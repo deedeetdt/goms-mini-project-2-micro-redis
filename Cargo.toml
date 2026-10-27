@@ -1,0 +1,13 @@
+[package]
+name = "micro-redis"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+publish = false
+
+[dependencies]
+redis-protocol = "6.0.0"
+tokio = { version = "1.53", features = ["macros", "rt-multi-thread", "net", "io-util"] }
+
+[dev-dependencies]
+tokio = { version = "1.53", features = ["time"] }
