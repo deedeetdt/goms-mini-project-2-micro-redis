@@ -11,7 +11,8 @@ use crate::{command, protocol};
 pub async fn serve(listener: TcpListener) -> io::Result<()> {
     loop {
         let (socket, address) = listener.accept().await?;
-        // Each task owns its connection. Waiting for one client leaves others free.
+        // `move` transfers the socket into the task, then into serve_connection.
+        // Each task can wait for its client while Tokio runs other tasks.
         tokio::spawn(async move {
             if let Err(error) = serve_connection(socket).await {
                 eprintln!("Connection {address} ended: {error}");
@@ -28,16 +29,23 @@ async fn serve_connection(mut socket: TcpStream) -> io::Result<()> {
             Ok(None) => return Ok(()),
             Err(error) => {
                 let reply = OwnedFrame::Error("ERR protocol error".into());
-                socket.write_all(&protocol::encode_reply(&reply)?).await?;
+                let response_bytes = protocol::encode_reply(&reply)?;
+                socket.write_all(&response_bytes).await?;
                 return Err(error);
             }
         };
 
         let reply = command::execute(arguments);
-        socket.write_all(&protocol::encode_reply(&reply)?).await?;
+        let response_bytes = protocol::encode_reply(&reply)?;
+        // This task owns the bytes while write_all borrows them across .await.
+        socket.write_all(&response_bytes).await?;
     }
 }
 
+// Borrows the connection's socket and byte buffer without taking ownership.
+// Ok(Some(arguments)): a complete command, with each argument owning its bytes.
+// Ok(None): the client closed the connection without leaving a partial command.
+// Err(error): reading failed, or the client sent a malformed/incomplete command.
 async fn read_request(
     socket: &mut TcpStream,
     buffer: &mut Vec<u8>,
@@ -49,6 +57,7 @@ async fn read_request(
             return Ok(Some(arguments));
         }
 
+        // If no bytes are ready, .await suspends this task until it can read.
         let count = socket.read(&mut chunk).await?;
         if count == 0 {
             return if buffer.is_empty() {

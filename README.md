@@ -36,6 +36,30 @@ other than `PING` return an unknown-command error at this stage. The server
 expects RESP2 arrays of bulk strings; a bare `PING` line sent with netcat is not
 a supported request format. No pipelining behavior is promised.
 
+## Reading the code
+
+Start with `src/main.rs` for startup, then `src/server.rs` for the connection
+loop. `src/command.rs` defines command behavior, and `src/protocol.rs` adapts the
+RESP2 library. `src/lib.rs` connects the modules and exposes the server for
+integration tests in `tests/server.rs`.
+
+For `PING hello`, follow this path:
+
+1. `serve` accepts the socket and moves it into a new Tokio task.
+2. `serve_connection` owns the socket and receive buffer. It lends both to
+   `read_request` using `&mut`, an exclusive temporary borrow.
+3. `decode_request` calls the parser library and copies each argument into an
+   owned byte vector. Those arguments stay valid when the receive buffer is
+   drained.
+4. `execute` takes ownership of the arguments. For a two-argument `PING`, it
+   removes the message vector with `pop()` and moves it into a bulk-string reply.
+5. `encode_reply` borrows the reply and creates the response bytes. The connection
+   owns those bytes while `write_all` borrows them until the write completes.
+
+When a network operation cannot progress, `.await` lets the task suspend so
+Tokio can run other tasks. The task keeps the values needed to resume. A `?`
+after a result returns early from the current function if that operation failed.
+
 ## Current design
 
 ```text

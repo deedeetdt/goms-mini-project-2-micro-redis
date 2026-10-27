@@ -6,8 +6,10 @@ use redis_protocol::resp2::{
     types::{OwnedFrame, RangeFrame, Resp2Frame},
 };
 
-// None means a valid request may still arrive when more TCP bytes are read.
-// The returned count tells the connection which bytes it can remove.
+// Arguments are Vec<Vec<u8>>: a list of byte strings, such as PING and hello.
+// Ok(Some((arguments, consumed))): a complete request and its wire byte count.
+// Ok(None): incomplete bytes; keep them in the buffer and read more.
+// Err(error): invalid protocol or request shape.
 pub fn decode_request(buffer: &[u8]) -> io::Result<Option<(Vec<Vec<u8>>, usize)>> {
     let Some((frame, consumed)) = decode_range(buffer).map_err(io::Error::other)? else {
         return Ok(None);
@@ -29,7 +31,10 @@ pub fn decode_request(buffer: &[u8]) -> io::Result<Option<(Vec<Vec<u8>>, usize)>
         if buffer.get(end..end + 2) != Some(b"\r\n") {
             return Err(invalid_request());
         }
-        arguments.push(buffer[start..end].to_vec());
+        // Copy each argument into its own vector, so the connection can safely
+        // remove the original request bytes from its buffer afterward.
+        let argument_bytes = buffer[start..end].to_vec();
+        arguments.push(argument_bytes);
     }
     Ok(Some((arguments, consumed)))
 }
