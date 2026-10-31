@@ -46,6 +46,12 @@ pub fn encode_reply(reply: &BytesFrame) -> io::Result<Vec<u8>> {
     Ok(buffer)
 }
 
+// redis-protocol's Null frame encodes a null BULK string ($-1). Blocking
+// timeouts require RESP2's distinct null ARRAY (*-1), so encode it explicitly.
+pub fn encode_null_array() -> Vec<u8> {
+    b"*-1\r\n".to_vec()
+}
+
 fn invalid_request() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,
@@ -94,6 +100,8 @@ mod tests {
 
     #[test]
     fn replies_use_correct_wire_types() {
+        assert_eq!(encode_null_array(), b"*-1\r\n");
+        assert_eq!(encode_reply(&BytesFrame::Null).unwrap(), b"$-1\r\n");
         assert_eq!(
             encode_reply(&BytesFrame::SimpleString(b"PONG".as_slice().into())).unwrap(),
             b"+PONG\r\n"

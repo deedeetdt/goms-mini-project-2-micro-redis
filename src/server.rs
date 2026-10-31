@@ -6,7 +6,11 @@ use tokio::{
     net::{TcpListener, TcpStream},
 };
 
-use crate::{command::Session, protocol, store::Store};
+use crate::{
+    command::{Execution, Session, pop_reply},
+    protocol,
+    store::Store,
+};
 
 pub async fn serve(listener: TcpListener) -> io::Result<()> {
     let store = Arc::new(Store::default());
@@ -39,9 +43,32 @@ async fn serve_connection(mut socket: TcpStream, store: Arc<Store>) -> io::Resul
             }
         };
 
-        // Store methods release their database lock before this synchronous call returns.
-        let reply = session.execute(arguments, &store);
-        let response_bytes = protocol::encode_reply(&reply)?;
+        // Store methods release their lock before execute returns, even when
+        // the result registers a waiting pop instead of producing a reply.
+        let response_bytes = match session.execute(arguments, &store) {
+            Execution::Reply(reply) => protocol::encode_reply(&reply)?,
+            Execution::Blocked { key, pending } => {
+                if !buffer.is_empty() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "pipelining while blocked is unsupported",
+                    ));
+                }
+                let mut extra_byte = [0];
+                let value = tokio::select! {
+                    value = pending.wait() => value,
+                    received = socket.read(&mut extra_byte) => {
+                        // Dropping the losing wait future unregisters this pop.
+                        if received? == 0 { return Ok(()); }
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, "pipelining while blocked is unsupported"));
+                    }
+                };
+                match value {
+                    Some(value) => protocol::encode_reply(&pop_reply(key, value))?,
+                    None => protocol::encode_null_array(),
+                }
+            }
+        };
         // This task owns the bytes while write_all borrows them across .await.
         socket.write_all(&response_bytes).await?;
     }
@@ -75,5 +102,72 @@ async fn read_request(
             };
         }
         buffer.extend_from_slice(&chunk[..count]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::{PopAttempt, Side};
+    use bytes::Bytes;
+    use std::time::Duration;
+    use tokio::{task::JoinHandle, time::timeout};
+
+    async fn waiting_connection() -> (Arc<Store>, TcpStream, JoinHandle<io::Result<()>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (socket, _) = listener.accept().await.unwrap();
+        let store = Arc::new(Store::default());
+        let task = tokio::spawn(serve_connection(socket, Arc::clone(&store)));
+        client
+            .write_all(b"*3\r\n$5\r\nBLPOP\r\n$4\r\njobs\r\n$1\r\n0\r\n")
+            .await
+            .unwrap();
+        // Observe registration, rather than relying on a sleep to guess ordering.
+        timeout(Duration::from_secs(3), async {
+            while store.waiter_count(0, b"jobs") != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        (store, client, task)
+    }
+
+    #[tokio::test]
+    async fn disconnect_unregisters_a_blocked_client_before_later_pushes() {
+        let (store, client, task) = waiting_connection().await;
+        drop(client);
+        timeout(Duration::from_secs(3), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(store.waiter_count(0, b"jobs"), 0);
+        store
+            .push(
+                0,
+                Bytes::from_static(b"jobs"),
+                vec![Bytes::from_static(b"kept")],
+                Side::Right,
+            )
+            .unwrap();
+        match store
+            .begin_pop(0, Bytes::from_static(b"jobs"), Side::Left, None)
+            .unwrap()
+        {
+            PopAttempt::Ready(value) => assert_eq!(value.as_ref(), b"kept"),
+            PopAttempt::Waiting(_) => panic!("disconnected client consumed a later item"),
+        }
+    }
+
+    #[tokio::test]
+    async fn aborting_a_connection_task_unregisters_its_waiter() {
+        let (store, _client, task) = waiting_connection().await;
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert_eq!(store.waiter_count(0, b"jobs"), 0);
     }
 }

@@ -8,7 +8,7 @@ publish = false
 [dependencies]
 bytes = "1.12"
 redis-protocol = { version = "6.0.0", features = ["bytes"] }
-tokio = { version = "1.53", features = ["macros", "rt-multi-thread", "net", "io-util"] }
+tokio = { version = "1.53", features = ["macros", "rt-multi-thread", "net", "io-util", "sync", "time"] }
 
 [dev-dependencies]
-tokio = { version = "1.53", features = ["time", "sync"] }
+tokio = { version = "1.53", features = ["test-util"] }

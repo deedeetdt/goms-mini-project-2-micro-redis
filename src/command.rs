@@ -1,7 +1,18 @@
+use std::{sync::Arc, time::Duration};
+
 use bytes::Bytes;
 use redis_protocol::resp2::types::BytesFrame;
+use tokio::time::Instant;
 
-use crate::store::{DATABASE_COUNT, Side, Store};
+use crate::{
+    blocking::PendingPop,
+    store::{DATABASE_COUNT, PopAttempt, Side, Store},
+};
+
+pub enum Execution {
+    Reply(BytesFrame),
+    Blocked { key: Bytes, pending: PendingPop },
+}
 
 // Each connection owns its own Session. The Store is shared by all connections.
 pub struct Session {
@@ -19,10 +30,25 @@ impl Default for Session {
 }
 
 impl Session {
-    pub fn execute(&mut self, mut arguments: Vec<Vec<u8>>, store: &Store) -> BytesFrame {
+    pub fn execute(&mut self, arguments: Vec<Vec<u8>>, store: &Arc<Store>) -> Execution {
         // Even a command error uses the first-command slot. PING counts too.
         let can_select = self.first_command;
         self.first_command = false;
+        if arguments[0].eq_ignore_ascii_case(b"BLPOP") {
+            return self.begin_pop(arguments, store, Side::Left, "blpop");
+        }
+        if arguments[0].eq_ignore_ascii_case(b"BRPOP") {
+            return self.begin_pop(arguments, store, Side::Right, "brpop");
+        }
+        Execution::Reply(self.execute_immediate(arguments, store, can_select))
+    }
+
+    fn execute_immediate(
+        &mut self,
+        mut arguments: Vec<Vec<u8>>,
+        store: &Store,
+        can_select: bool,
+    ) -> BytesFrame {
         let name = &arguments[0];
 
         if name.eq_ignore_ascii_case(b"SELECT") {
@@ -85,6 +111,34 @@ impl Session {
         BytesFrame::Error("ERR unknown command".into())
     }
 
+    fn begin_pop(
+        &self,
+        mut arguments: Vec<Vec<u8>>,
+        store: &Arc<Store>,
+        side: Side,
+        command: &str,
+    ) -> Execution {
+        if arguments.len() < 3 {
+            return Execution::Reply(wrong_arity(command));
+        }
+        if arguments.len() != 3 {
+            return Execution::Reply(BytesFrame::Error(
+                "ERR only single-key blocking pops are supported at this stage".into(),
+            ));
+        }
+        let timeout = arguments.pop().expect("pop has a timeout");
+        let deadline = match parse_deadline(&timeout) {
+            Ok(deadline) => deadline,
+            Err(error) => return Execution::Reply(error),
+        };
+        let key = Bytes::from(arguments.pop().expect("pop has a key"));
+        match store.begin_pop(self.database, key.clone(), side, deadline) {
+            Ok(PopAttempt::Ready(value)) => Execution::Reply(pop_reply(key, value)),
+            Ok(PopAttempt::Waiting(pending)) => Execution::Blocked { key, pending },
+            Err(_) => Execution::Reply(wrong_type()),
+        }
+    }
+
     fn select(&mut self, arguments: &[Vec<u8>], can_select: bool) -> BytesFrame {
         if !can_select {
             return BytesFrame::Error("ERR SELECT is only allowed as the first command".into());
@@ -118,6 +172,30 @@ fn invalid_integer() -> BytesFrame {
     BytesFrame::Error("ERR value is not an integer or out of range".into())
 }
 
+pub fn pop_reply(key: Bytes, value: Bytes) -> BytesFrame {
+    BytesFrame::Array(vec![
+        BytesFrame::BulkString(key),
+        BytesFrame::BulkString(value),
+    ])
+}
+
 fn wrong_type() -> BytesFrame {
     BytesFrame::Error("WRONGTYPE Operation against a key holding the wrong kind of value".into())
+}
+
+fn parse_deadline(argument: &[u8]) -> Result<Option<Instant>, BytesFrame> {
+    let invalid =
+        || BytesFrame::Error("ERR timeout must be a finite non-negative number of seconds".into());
+    let text = std::str::from_utf8(argument).map_err(|_| invalid())?;
+    let seconds = text.parse::<f64>().map_err(|_| invalid())?;
+    if !seconds.is_finite() || seconds < 0.0 {
+        return Err(invalid());
+    }
+    // Redis zero means wait indefinitely; a tiny positive timeout still expires.
+    if seconds == 0.0 {
+        return Ok(None);
+    }
+    let duration = Duration::try_from_secs_f64(seconds).map_err(|_| invalid())?;
+    let deadline = Instant::now().checked_add(duration).ok_or_else(invalid)?;
+    Ok(Some(deadline))
 }
