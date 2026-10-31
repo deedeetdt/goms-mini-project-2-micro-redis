@@ -2,8 +2,8 @@ use std::io;
 
 use redis_protocol::resp2::{
     decode::decode_range,
-    encode::encode,
-    types::{OwnedFrame, RangeFrame, Resp2Frame},
+    encode::encode_bytes,
+    types::{BytesFrame, RangeFrame, Resp2Frame},
 };
 
 // Arguments are Vec<Vec<u8>>: a list of byte strings, such as PING and hello.
@@ -39,9 +39,9 @@ pub fn decode_request(buffer: &[u8]) -> io::Result<Option<(Vec<Vec<u8>>, usize)>
     Ok(Some((arguments, consumed)))
 }
 
-pub fn encode_reply(reply: &OwnedFrame) -> io::Result<Vec<u8>> {
+pub fn encode_reply(reply: &BytesFrame) -> io::Result<Vec<u8>> {
     let mut buffer = vec![0; reply.encode_len(false)];
-    let written = encode(&mut buffer, reply, false).map_err(io::Error::other)?;
+    let written = encode_bytes(&mut buffer, reply, false).map_err(io::Error::other)?;
     buffer.truncate(written);
     Ok(buffer)
 }
@@ -95,11 +95,11 @@ mod tests {
     #[test]
     fn replies_use_correct_wire_types() {
         assert_eq!(
-            encode_reply(&OwnedFrame::SimpleString(b"PONG".to_vec())).unwrap(),
+            encode_reply(&BytesFrame::SimpleString(b"PONG".as_slice().into())).unwrap(),
             b"+PONG\r\n"
         );
         assert_eq!(
-            encode_reply(&OwnedFrame::BulkString(vec![])).unwrap(),
+            encode_reply(&BytesFrame::BulkString(Vec::new().into())).unwrap(),
             b"$0\r\n\r\n"
         );
     }

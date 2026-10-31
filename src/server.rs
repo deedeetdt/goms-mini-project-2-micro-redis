@@ -1,41 +1,46 @@
-use std::io;
+use std::{io, sync::Arc};
 
-use redis_protocol::resp2::types::OwnedFrame;
+use redis_protocol::resp2::types::BytesFrame;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
 };
 
-use crate::{command, protocol};
+use crate::{command::Session, protocol, store::Store};
 
 pub async fn serve(listener: TcpListener) -> io::Result<()> {
+    let store = Arc::new(Store::default());
     loop {
         let (socket, address) = listener.accept().await?;
+        // Arc::clone shares ownership of the same store, without copying databases.
+        let store = Arc::clone(&store);
         // `move` transfers the socket into the task, then into serve_connection.
         // Each task can wait for its client while Tokio runs other tasks.
         tokio::spawn(async move {
-            if let Err(error) = serve_connection(socket).await {
+            if let Err(error) = serve_connection(socket, store).await {
                 eprintln!("Connection {address} ended: {error}");
             }
         });
     }
 }
 
-async fn serve_connection(mut socket: TcpStream) -> io::Result<()> {
+async fn serve_connection(mut socket: TcpStream, store: Arc<Store>) -> io::Result<()> {
     let mut buffer = Vec::new();
+    let mut session = Session::default();
     loop {
         let arguments = match read_request(&mut socket, &mut buffer).await {
             Ok(Some(arguments)) => arguments,
             Ok(None) => return Ok(()),
             Err(error) => {
-                let reply = OwnedFrame::Error("ERR protocol error".into());
+                let reply = BytesFrame::Error("ERR protocol error".into());
                 let response_bytes = protocol::encode_reply(&reply)?;
                 socket.write_all(&response_bytes).await?;
                 return Err(error);
             }
         };
 
-        let reply = command::execute(arguments);
+        // Store methods release their database lock before this synchronous call returns.
+        let reply = session.execute(arguments, &store);
         let response_bytes = protocol::encode_reply(&reply)?;
         // This task owns the bytes while write_all borrows them across .await.
         socket.write_all(&response_bytes).await?;

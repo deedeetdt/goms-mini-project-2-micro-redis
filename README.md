@@ -1,8 +1,8 @@
 # Micro-Redis
 
-A Rust/Tokio implementation of the Mini 2 Redis-compatible service. Work is
-incremental: currently only the TCP/RESP2 connection layer and `PING [message]`
-are implemented. Storage, database selection and list commands are still missing.
+A single-machine, in-memory Redis-compatible service in Rust with Tokio.
+Currently implemented: `PING`, `SELECT`, `SET`, `GET`, and `EXISTS`.
+List pushes and blocking pops are still to come. This is not the full Redis server.
 
 ## Build and run
 
@@ -18,67 +18,144 @@ The server prints `Listening on 127.0.0.1:6380`. Without `--port`, it uses `6379
 It listens on loopback for local clients. `--help` prints usage. Stop it with
 Ctrl-C. If a port is already in use, choose another port.
 
-In a second terminal:
+All databases belong to the server, so closing a client does not delete data.
+Stopping the server loses all data; persistence is outside the assignment scope.
+
+## Try the commands
+
+Open an interactive client in another terminal:
 
 ```sh
+redis-cli -2 -p 6380
+```
+
+On a freshly started server, enter the following commands on that connection:
+
+```text
+SELECT 1
+OK
+SET name Alice
+OK
+GET name
+"Alice"
+EXISTS name name missing
+(integer) 2
+SELECT 2
+(error) ERR SELECT is only allowed as the first command
+```
+
+A second interactive client starts in database 0. `GET name` there returns
+`(nil)`, because Alice was stored in database 1. You can also open a new client
+and have it select database 1 automatically:
+
+```sh
+redis-cli -2 -p 6380 -n 1 GET name
+# Alice (quoting depends on redis-cli's output mode)
 redis-cli -2 -p 6380 PING
 # PONG
 redis-cli -2 -p 6380 PING hello
-# "hello" (quoting depends on redis-cli's output mode)
-redis-cli -2 -p 6380 PING ""
-# "" (an empty bulk string)
-redis-cli -2 -p 6380 PING a b
-# (error) ERR wrong number of arguments for 'ping' command
+# hello
 ```
 
-Use `redis-cli -2 -p 6380` without a command for an interactive session. Commands
-other than `PING` return an unknown-command error at this stage. The server
-expects RESP2 arrays of bulk strings; a bare `PING` line sent with netcat is not
-a supported request format. No pipelining behavior is promised.
+Each separate invocation of `redis-cli` opens a new connection. Commands typed
+inside one interactive client share that client's connection and selection.
+
+| Command | Behavior |
+| --- | --- |
+| `PING [message]` | Returns PONG, or echoes the exact message bytes |
+| `SELECT index` | Selects database 0 through 15, only as the first command |
+| `SET key value` | Creates or overwrites a string; options are unsupported |
+| `GET key` | Returns a string, or a null bulk string for a missing key |
+| `EXISTS key [key ...]` | Counts existing keys, including repeated occurrences |
+
+Keys and string values are binary-safe and may be empty. Command names are
+case-insensitive. Other commands return an unknown-command error. Wrong argument
+counts return errors without changing stored values.
+
+### The assignment's SELECT restriction
+
+The selected database belongs to one connection and defaults to 0. If `SELECT`
+is used, it must be the very first command. Later attempts fail, including after
+`PING`, an unknown command, a failed `SELECT`, or an earlier successful `SELECT`.
+An invalid first `SELECT` leaves the connection in database 0. To choose another
+database afterward, open a new connection. This startup-only restriction is
+specific to the assignment; ordinary standalone Redis permits later selection.
+
+The server expects RESP2 arrays of bulk strings; a bare `PING` line sent with
+netcat is not a supported request format. No pipelining behavior is promised.
 
 ## Reading the code
 
 Start with `src/main.rs` for startup, then `src/server.rs` for the connection
-loop. `src/command.rs` defines command behavior, and `src/protocol.rs` adapts the
-RESP2 library. `src/lib.rs` connects the modules and exposes the server for
-integration tests in `tests/server.rs`.
-
-For `PING hello`, follow this path:
-
-1. `serve` accepts the socket and moves it into a new Tokio task.
-2. `serve_connection` owns the socket and receive buffer. It lends both to
-   `read_request` using `&mut`, an exclusive temporary borrow.
-3. `decode_request` calls the parser library and copies each argument into an
-   owned byte vector. Those arguments stay valid when the receive buffer is
-   drained.
-4. `execute` takes ownership of the arguments. For a two-argument `PING`, it
-   removes the message vector with `pop()` and moves it into a bulk-string reply.
-5. `encode_reply` borrows the reply and creates the response bytes. The connection
-   owns those bytes while `write_all` borrows them until the write completes.
-
-When a network operation cannot progress, `.await` lets the task suspend so
-Tokio can run other tasks. The task keeps the values needed to resume. A `?`
-after a result returns early from the current function if that operation failed.
-
-## Current design
+loop. `src/command.rs` contains each connection's session state, command
+validation and dispatch. `src/store.rs` owns the shared databases and their locks.
+`src/protocol.rs` adapts the RESP2 library. `src/lib.rs` connects the modules and
+exposes the server for integration tests in `tests/server.rs`.
 
 ```text
-main: arguments -> bind TCP listener
-server: accept -> spawn one Tokio task owning each socket
-connection: buffer bytes -> decode request -> execute command -> encode/write reply
+main: bind TCP listener
+server: create one shared Store -> accept -> spawn connection tasks
+connection: buffer bytes -> decode arguments -> execute using its Session
+                                                |
+                                       lock selected database
+                                       read or update entries
+                                       release lock
+                                                |
+                                      encode reply -> async write
 ```
 
-`redis-protocol` handles RESP2 decoding and encoding; our adapter validates the
-array-of-bulk-strings request shape and bulk-string CRLF trailers. TCP may split
-a request across reads, so each connection retains its buffer until a complete
-request arrives. A malformed request receives a protocol error and closes that
-connection; command errors allow the next request on the same connection.
+`redis-protocol` handles wire decoding and encoding. The adapter checks request
+shape and CRLF trailers, and copies arguments into owned byte vectors so they
+remain valid when the receive buffer is drained. Incomplete requests stay in the
+buffer until more bytes arrive. Malformed requests get a protocol error and
+close that connection; command errors allow another request on the connection.
 
-The Tokio runtime uses multiple worker threads. A task awaiting input yields to
-the runtime, allowing other connections to progress. There is no shared database
-state yet. `PING` is exempt from the assignment's linearizability requirement;
-the storage and blocking-command linearizability argument will be documented
-when those commands exist.
+### Ownership and async
+
+Every connection task owns its socket, receive buffer and `Session`. All tasks
+share one `Store` through `Arc`: cloning that handle shares ownership without
+copying the databases. Each database is a `HashMap` protected by its own standard
+`Mutex`. Database operations are synchronous methods, keeping mutex guards out
+of async network operations.
+
+For `SET name Alice`, the handler moves the key and value out of the command
+arguments into the selected database. Values use immutable, reference-counted
+`Bytes`. For `GET name`, the store clones a small `Bytes` handle while locked,
+then releases the lock. That reply keeps Alice alive even if another client
+subsequently overwrites the key. The encoder copies the reply into the network
+output buffer after the lock has been released.
+
+When a network operation cannot progress, `.await` lets the task suspend so
+Tokio can run other tasks. A `?` after a result returns early from the current
+function if that operation failed.
+
+## Linearizability and performance
+
+A command must take effect at one point between its request and reply:
+
+- `SELECT`: updating the connection's database index. Later commands on that
+  connection run sequentially and cannot change that index.
+- `SET`: inserting/replacing the entry while holding that database's mutex.
+- `GET`: looking up the entry and retaining its immutable value while locked.
+- `EXISTS`: all lookups occur under one lock, so the count describes a single
+  database state. Duplicate keys are counted repeatedly.
+
+The mutex orders commands sharing a database. A command completing before
+another starts has already released its lock. Different databases are independent
+and their operations can be interleaved without changing those results. Replies
+can arrive in a different order for overlapping requests; a GET retains the
+value it actually observed. PING is excluded from the assignment's linearizability
+history, but still counts as the first command for the SELECT startup rule.
+
+There is no mutex guard held across an `.await`. Different databases have separate
+locks; commands using the same database still take turns. Hash-map lookups and
+updates are expected O(1) with respect to the number of stored entries, and EXISTS
+performs O(N) lookups for N supplied keys. Hashing, parsing and transmitting data
+also cost time proportional to the bytes involved. GET retains its value using a
+cheap reference-count increment rather than copying the whole value under lock.
+This design has not been throughput- or latency-benchmarked.
+
+The blocking-command linearizability argument will be added with those commands.
 
 ## Checks
 
@@ -88,8 +165,14 @@ cargo test --locked
 cargo clippy --locked --all-targets -- -D warnings
 ```
 
-Tests check CLI argument parsing, partial and malformed requests, binary and
-empty messages, exact RESP2 reply bytes, sequential commands, connection error
-isolation, a stalled client alongside an active client, and multiple clients.
-Network tests bind OS-assigned ports and bound their response waits. They do not
-yet verify storage commands or linearizability.
+Tests cover CLI arguments, fragmented/malformed requests, exact RESP2 reply bytes,
+binary/empty keys and values, overwrite and missing-key behavior, duplicate EXISTS
+keys, all 16 databases, connection-local selection and invalid/late SELECT errors.
+Concurrency checks include independent database locks, retained GET snapshots,
+a stalled client alongside an active client, cross-client reads after completed
+writes, and concurrent overwrites/readers checking for torn values.
+
+TCP tests use OS-assigned ports, bounded response waits, and a barrier to start
+competing read/write clients. Tests provide regression evidence; they are not an
+automatic exhaustive linearizability checker. List/wrong-type behavior and
+blocking commands remain outside the currently implemented/tested scope.
