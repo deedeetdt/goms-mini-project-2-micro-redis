@@ -176,3 +176,5 @@ TCP tests use OS-assigned ports, bounded response waits, and a barrier to start
 competing read/write clients. Tests provide regression evidence; they are not an
 automatic exhaustive linearizability checker. List/wrong-type behavior and
 blocking commands remain outside the currently implemented/tested scope.
+
+TCP test connection and RESP2 assertion helpers are shared in `tests/common/mod.rs`.

@@ -1,59 +1,12 @@
-use std::{net::SocketAddr, time::Duration};
+mod common;
 
+use common::{TestServer, check_command, expect_reply, request};
+use std::time::Duration;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
-    task::{JoinHandle, JoinSet},
+    task::JoinSet,
     time::timeout,
 };
-
-struct TestServer {
-    address: SocketAddr,
-    task: JoinHandle<std::io::Result<()>>,
-}
-
-impl TestServer {
-    async fn start() -> Self {
-        // Port 0 asks the OS for an available port, avoiding test conflicts.
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let task = tokio::spawn(micro_redis::server::serve(listener));
-        Self { address, task }
-    }
-
-    async fn connect(&self) -> TcpStream {
-        timeout(Duration::from_secs(3), TcpStream::connect(self.address))
-            .await
-            .unwrap()
-            .unwrap()
-    }
-}
-
-impl Drop for TestServer {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
-}
-
-// Check exact wire bytes independently of the production encoder/decoder.
-async fn expect_reply(socket: &mut TcpStream, expected: &[u8]) {
-    let mut received = vec![0; expected.len()];
-    timeout(Duration::from_secs(3), socket.read_exact(&mut received))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(received, expected);
-}
-
-fn request(arguments: &[&[u8]]) -> Vec<u8> {
-    let mut bytes = format!("*{}\r\n", arguments.len()).into_bytes();
-    for argument in arguments {
-        bytes.extend_from_slice(format!("${}\r\n", argument.len()).as_bytes());
-        bytes.extend_from_slice(argument);
-        bytes.extend_from_slice(b"\r\n");
-    }
-    bytes
-}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ping_variants_and_command_errors_on_one_connection() {
@@ -147,11 +100,6 @@ async fn multiple_clients_receive_their_own_messages() {
     while let Some(result) = clients.join_next().await {
         result.unwrap();
     }
-}
-
-async fn check_command(socket: &mut TcpStream, arguments: &[&[u8]], expected: &[u8]) {
-    socket.write_all(&request(arguments)).await.unwrap();
-    expect_reply(socket, expected).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
