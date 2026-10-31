@@ -1,7 +1,7 @@
 use bytes::Bytes;
 use redis_protocol::resp2::types::BytesFrame;
 
-use crate::store::{DATABASE_COUNT, Store};
+use crate::store::{DATABASE_COUNT, Side, Store};
 
 // Each connection owns its own Session. The Store is shared by all connections.
 pub struct Session {
@@ -53,8 +53,9 @@ impl Session {
                 return wrong_arity("get");
             }
             return match store.get(self.database, &arguments[1]) {
-                Some(value) => BytesFrame::BulkString(value),
-                None => BytesFrame::Null,
+                Ok(Some(value)) => BytesFrame::BulkString(value),
+                Ok(None) => BytesFrame::Null,
+                Err(_) => wrong_type(),
             };
         }
         if name.eq_ignore_ascii_case(b"EXISTS") {
@@ -62,6 +63,24 @@ impl Session {
                 return wrong_arity("exists");
             }
             return BytesFrame::Integer(store.exists(self.database, &arguments[1..]));
+        }
+        if name.eq_ignore_ascii_case(b"LPUSH") || name.eq_ignore_ascii_case(b"RPUSH") {
+            let (side, command) = if name.eq_ignore_ascii_case(b"LPUSH") {
+                (Side::Left, "lpush")
+            } else {
+                (Side::Right, "rpush")
+            };
+            if arguments.len() < 3 {
+                return wrong_arity(command);
+            }
+            let mut parts = arguments.into_iter();
+            parts.next(); // command name
+            let key = Bytes::from(parts.next().expect("push has a key"));
+            let values = parts.map(Bytes::from).collect();
+            return match store.push(self.database, key, values, side) {
+                Ok(length) => BytesFrame::Integer(length as i64),
+                Err(_) => wrong_type(),
+            };
         }
         BytesFrame::Error("ERR unknown command".into())
     }
@@ -97,4 +116,8 @@ fn wrong_arity(command: &str) -> BytesFrame {
 
 fn invalid_integer() -> BytesFrame {
     BytesFrame::Error("ERR value is not an integer or out of range".into())
+}
+
+fn wrong_type() -> BytesFrame {
+    BytesFrame::Error("WRONGTYPE Operation against a key holding the wrong kind of value".into())
 }

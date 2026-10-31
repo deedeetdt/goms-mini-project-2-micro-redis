@@ -1,8 +1,8 @@
 # Micro-Redis
 
 A single-machine, in-memory Redis-compatible service in Rust with Tokio.
-Currently implemented: `PING`, `SELECT`, `SET`, `GET`, and `EXISTS`.
-List pushes and blocking pops are still to come. This is not the full Redis server.
+Currently implemented: `PING`, `SELECT`, `SET`, `GET`, `EXISTS`, `LPUSH`, and
+`RPUSH`. Blocking pops are still to come. This is not the full Redis server.
 
 ## Build and run
 
@@ -67,10 +67,16 @@ inside one interactive client share that client's connection and selection.
 | `SET key value` | Creates or overwrites a string; options are unsupported |
 | `GET key` | Returns a string, or a null bulk string for a missing key |
 | `EXISTS key [key ...]` | Counts existing keys, including repeated occurrences |
+| `LPUSH key value [value ...]` | Adds one or more values at the left end of a list |
+| `RPUSH key value [value ...]` | Adds one or more values at the right end of a list |
 
 Keys and string values are binary-safe and may be empty. Command names are
 case-insensitive. Other commands return an unknown-command error. Wrong argument
-counts return errors without changing stored values.
+counts return errors without changing stored values. GET on a list and pushes on
+a string return WRONGTYPE. SET can replace a list with a string. Pushes return the
+updated length. For example, `RPUSH jobs a b c` returns 3 and a subsequent
+`LPUSH jobs d` returns 4. Removing/reading list items will be added with blocking
+pop commands; GET continues to retrieve strings only.
 
 ### The assignment's SELECT restriction
 
@@ -88,7 +94,8 @@ netcat is not a supported request format. No pipelining behavior is promised.
 
 Start with `src/main.rs` for startup, then `src/server.rs` for the connection
 loop. `src/command.rs` contains each connection's session state, command
-validation and dispatch. `src/store.rs` owns the shared databases and their locks.
+validation and dispatch. `src/store.rs` owns the shared databases and their locks. Its Value enum holds
+either a string or a VecDeque list; each key has exactly one value type.
 `src/protocol.rs` adapts the RESP2 library. `src/lib.rs` connects the modules and
 exposes the server for integration tests in `tests/server.rs`.
 
@@ -139,6 +146,8 @@ A command must take effect at one point between its request and reply:
 - `GET`: looking up the entry and retaining its immutable value while locked.
 - `EXISTS`: all lookups occur under one lock, so the count describes a single
   database state. Duplicate keys are counted repeatedly.
+- `LPUSH`/`RPUSH`: the entire batch is inserted while holding the database lock.
+  VecDeque supports amortized O(1) insertions at either end.
 
 The mutex orders commands sharing a database. A command completing before
 another starts has already released its lock. Different databases are independent
@@ -174,7 +183,7 @@ writes, and concurrent overwrites/readers checking for torn values.
 
 TCP tests use OS-assigned ports, bounded response waits, and a barrier to start
 competing read/write clients. Tests provide regression evidence; they are not an
-automatic exhaustive linearizability checker. List/wrong-type behavior and
-blocking commands remain outside the currently implemented/tested scope.
+automatic exhaustive linearizability checker. Push and type-error tests live in `tests/pushes.rs`. Blocking commands and their
+concurrency tests remain outside the currently implemented/tested scope.
 
 TCP test connection and RESP2 assertion helpers are shared in `tests/common/mod.rs`.
