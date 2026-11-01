@@ -41,23 +41,53 @@ impl Side {
 #[derive(Debug)]
 pub struct WrongType;
 
+// Both immediate and delayed pops report which key supplied the item.
+#[derive(Debug)]
+pub struct Popped {
+    pub key: Bytes,
+    pub value: Bytes,
+}
+
 pub enum PopAttempt {
-    Ready(Bytes),
+    Ready(Popped),
     Waiting(PendingPop),
 }
 
 struct Waiter {
-    id: u64,
+    keys: Vec<Bytes>,
     side: Side,
     deadline: Option<Instant>,
-    sender: oneshot::Sender<Option<Bytes>>,
+    sender: oneshot::Sender<Option<Popped>>,
 }
 
 #[derive(Default)]
 struct Database {
     entries: HashMap<Bytes, Value>,
-    waiters: HashMap<Bytes, VecDeque<Waiter>>,
+    // Each queue holds request IDs. The request and its sender are owned once.
+    waiters_by_key: HashMap<Bytes, VecDeque<u64>>,
+    waiters: HashMap<u64, Waiter>,
     next_waiter_id: u64,
+}
+
+impl Database {
+    // Called only under this database's mutex. Removing the single request record
+    // claims the wait, and removing its queue entries prevents a second delivery.
+    // A push has already popped the ID from popped_key, so skip scanning that queue.
+    fn take_waiter(&mut self, id: u64, popped_key: Option<&Bytes>) -> Option<Waiter> {
+        let waiter = self.waiters.remove(&id)?;
+        for key in &waiter.keys {
+            if popped_key == Some(key) {
+                continue;
+            }
+            if let Some(queue) = self.waiters_by_key.get_mut(key) {
+                queue.retain(|queued_id| *queued_id != id);
+                if queue.is_empty() {
+                    self.waiters_by_key.remove(key);
+                }
+            }
+        }
+        Some(waiter)
+    }
 }
 
 pub struct Store {
@@ -119,10 +149,8 @@ impl Store {
         let mut db = self.databases[database]
             .lock()
             .expect("database lock poisoned");
-        let Database {
-            entries, waiters, ..
-        } = &mut *db;
-        let entry = entries
+        let entry = db
+            .entries
             .entry(key.clone())
             .or_insert_with(|| Value::List(VecDeque::new()));
         let Value::List(list) = entry else {
@@ -133,34 +161,46 @@ impl Store {
         }
         // Redis replies with the length after the whole push, before serving pops.
         let length = list.len();
-        if let Some(queue) = waiters.get_mut(&key) {
-            while !list.is_empty() {
-                let Some(waiter) = queue.pop_front() else {
-                    break;
-                };
-                if waiter.sender.is_closed() {
-                    continue;
-                }
-                if waiter
-                    .deadline
-                    .is_some_and(|deadline| deadline <= Instant::now())
-                {
-                    let _ = waiter.sender.send(None);
-                    continue;
-                }
-                let value = waiter.side.pop(list).expect("list is nonempty");
-                // send() is synchronous: selection and delivery are committed
-                // under one lock, before timeout/cancellation can remove the waiter.
-                if let Err(Some(value)) = waiter.sender.send(Some(value)) {
-                    waiter.side.push(list, value);
-                }
+        while matches!(db.entries.get(&key), Some(Value::List(list)) if !list.is_empty()) {
+            let Some(id) = db
+                .waiters_by_key
+                .get_mut(&key)
+                .and_then(VecDeque::pop_front)
+            else {
+                break;
+            };
+            if db.waiters_by_key[&key].is_empty() {
+                db.waiters_by_key.remove(&key);
             }
-            if queue.is_empty() {
-                waiters.remove(&key);
+            let waiter = db
+                .take_waiter(id, Some(&key))
+                .expect("queued IDs refer to registered requests");
+            if waiter.sender.is_closed() {
+                continue;
+            }
+            if waiter
+                .deadline
+                .is_some_and(|deadline| deadline <= Instant::now())
+            {
+                let _ = waiter.sender.send(None);
+                continue;
+            }
+            let Some(Value::List(list)) = db.entries.get_mut(&key) else {
+                unreachable!("the push created a list under this lock");
+            };
+            let value = waiter.side.pop(list).expect("list is nonempty");
+            let popped = Popped {
+                key: key.clone(),
+                value,
+            };
+            // send() is synchronous. Claim, all-key cleanup and delivery happen
+            // under one lock, before another push or timeout can claim this ID.
+            if let Err(Some(popped)) = waiter.sender.send(Some(popped)) {
+                waiter.side.push(list, popped.value);
             }
         }
-        if list.is_empty() {
-            entries.remove(&key);
+        if matches!(db.entries.get(&key), Some(Value::List(list)) if list.is_empty()) {
+            db.entries.remove(&key);
         }
         Ok(length)
     }
@@ -168,61 +208,73 @@ impl Store {
     pub fn begin_pop(
         self: &Arc<Self>,
         database: usize,
-        key: Bytes,
+        keys: Vec<Bytes>,
         side: Side,
         deadline: Option<Instant>,
     ) -> Result<PopAttempt, WrongType> {
         let mut db = self.databases[database]
             .lock()
             .expect("database lock poisoned");
-        if let Some(entry) = db.entries.get_mut(&key) {
-            let Value::List(list) = entry else {
-                return Err(WrongType);
-            };
-            let value = side.pop(list).expect("stored lists are nonempty");
-            if list.is_empty() {
-                db.entries.remove(&key);
+        // Check in argument order. A ready earlier list wins without inspecting
+        // later keys; a string encountered before any ready list is WRONGTYPE.
+        for key in &keys {
+            if let Some(entry) = db.entries.get_mut(key) {
+                let Value::List(list) = entry else {
+                    return Err(WrongType);
+                };
+                let value = side.pop(list).expect("stored lists are nonempty");
+                if list.is_empty() {
+                    db.entries.remove(key);
+                }
+                return Ok(PopAttempt::Ready(Popped {
+                    key: key.clone(),
+                    value,
+                }));
             }
-            return Ok(PopAttempt::Ready(value));
         }
-        // The empty check and FIFO registration share this lock. A push cannot
-        // slip between them and leave the client asleep with an available item.
+        // Check all keys and register under one lock: no push can slip between.
+        // Repeated keys keep their first position but need only one registration.
+        // The command layer bounds the supplied keys to five.
+        let mut unique_keys = Vec::new();
+        for key in keys {
+            if !unique_keys.contains(&key) {
+                unique_keys.push(key);
+            }
+        }
         let id = db.next_waiter_id;
         db.next_waiter_id = id.checked_add(1).expect("waiter ID space exhausted");
         let (sender, receiver) = oneshot::channel();
-        db.waiters
-            .entry(key.clone())
-            .or_default()
-            .push_back(Waiter {
-                id,
+        for key in &unique_keys {
+            db.waiters_by_key
+                .entry(key.clone())
+                .or_default()
+                .push_back(id);
+        }
+        db.waiters.insert(
+            id,
+            Waiter {
+                keys: unique_keys,
                 side,
                 deadline,
                 sender,
-            });
-        let pending = PendingPop::new(Arc::clone(self), database, key, id, receiver, deadline);
+            },
+        );
+        let pending = PendingPop::new(Arc::clone(self), database, id, receiver, deadline);
         Ok(PopAttempt::Waiting(pending))
     }
 
-    pub fn remove_waiter(&self, database: usize, key: &[u8], id: u64) -> bool {
-        let mut db = self.databases[database]
+    pub fn remove_waiter(&self, database: usize, id: u64) -> bool {
+        self.databases[database]
             .lock()
-            .expect("database lock poisoned");
-        let Some(queue) = db.waiters.get_mut(key) else {
-            return false;
-        };
-        let previous_length = queue.len();
-        queue.retain(|waiter| waiter.id != id);
-        let removed = queue.len() != previous_length;
-        if queue.is_empty() {
-            db.waiters.remove(key);
-        }
-        removed
+            .expect("database lock poisoned")
+            .take_waiter(id, None)
+            .is_some()
     }
 
     #[cfg(test)]
     pub fn waiter_count(&self, database: usize, key: &[u8]) -> usize {
         let db = self.databases[database].lock().unwrap();
-        db.waiters.get(key).map_or(0, VecDeque::len)
+        db.waiters_by_key.get(key).map_or(0, VecDeque::len)
     }
 }
 

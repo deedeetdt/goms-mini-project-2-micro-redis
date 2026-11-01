@@ -155,7 +155,7 @@ async fn waiters_and_lists_are_isolated_between_databases() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn malformed_list_commands_return_errors_and_multi_key_waits_are_deferred() {
+async fn malformed_list_commands_return_errors() {
     let server = TestServer::start().await;
     let mut client = server.connect().await;
     for arguments in [
@@ -186,8 +186,10 @@ async fn malformed_list_commands_return_errors_and_multi_key_waits_are_deferred(
     }
     check_command(
         &mut client,
-        &[b"BLPOP", b"one", b"two", b"0"],
-        b"-ERR only single-key blocking pops are supported at this stage\r\n",
+        &[
+            b"BLPOP", b"one", b"two", b"three", b"four", b"five", b"six", b"0",
+        ],
+        b"-ERR blocking pops accept at most 5 keys\r\n",
     )
     .await;
     check_command(&mut client, &[b"EXISTS", b"jobs"], b":0\r\n").await;

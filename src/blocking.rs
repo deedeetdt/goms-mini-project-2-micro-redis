@@ -1,21 +1,20 @@
 use std::sync::Arc;
 
-use bytes::Bytes;
 use tokio::{
     sync::oneshot,
     time::{Instant, sleep_until},
 };
 
-use crate::store::Store;
+use crate::store::{Popped, Store};
 
-// Owns one registered wait. Dropping it unregisters the request, including when
-// the connection task is cancelled or its client disconnects.
+// Owns one registered request, which may appear in several key queues.
+// Dropping it unregisters all keys, including when the connection task is
+// cancelled or its client disconnects.
 pub struct PendingPop {
     store: Arc<Store>,
     database: usize,
-    key: Bytes,
     id: u64,
-    receiver: oneshot::Receiver<Option<Bytes>>,
+    receiver: oneshot::Receiver<Option<Popped>>,
     deadline: Option<Instant>,
     registered: bool,
 }
@@ -24,15 +23,13 @@ impl PendingPop {
     pub fn new(
         store: Arc<Store>,
         database: usize,
-        key: Bytes,
         id: u64,
-        receiver: oneshot::Receiver<Option<Bytes>>,
+        receiver: oneshot::Receiver<Option<Popped>>,
         deadline: Option<Instant>,
     ) -> Self {
         Self {
             store,
             database,
-            key,
             id,
             receiver,
             deadline,
@@ -41,12 +38,12 @@ impl PendingPop {
     }
 
     // No database lock is held while awaiting either the channel or the timer.
-    pub async fn wait(mut self) -> Option<Bytes> {
+    pub async fn wait(mut self) -> Option<Popped> {
         let received = if let Some(deadline) = self.deadline {
             tokio::select! {
                 received = &mut self.receiver => received,
                 _ = sleep_until(deadline) => {
-                    if self.store.remove_waiter(self.database, &self.key, self.id) {
+                    if self.store.remove_waiter(self.database, self.id) {
                         // Removing the registration under the lock wins the timeout race.
                         self.registered = false;
                         return None;
@@ -71,7 +68,7 @@ impl PendingPop {
 impl Drop for PendingPop {
     fn drop(&mut self) {
         if self.registered {
-            self.store.remove_waiter(self.database, &self.key, self.id);
+            self.store.remove_waiter(self.database, self.id);
         }
     }
 }

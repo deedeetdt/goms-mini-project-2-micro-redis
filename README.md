@@ -2,7 +2,7 @@
 
 A single-machine, in-memory Redis-compatible service in Rust with Tokio.
 Currently implemented: `PING`, `SELECT`, `SET`, `GET`, `EXISTS`, `LPUSH`, `RPUSH`,
-and single-key `BLPOP`/`BRPOP`. Blocking pops on multiple keys are the next stage.
+and `BLPOP`/`BRPOP` with one through five keys.
 This is not the full Redis server.
 
 ## Build and run
@@ -70,13 +70,15 @@ inside one interactive client share that client's connection and selection.
 | `EXISTS key [key ...]` | Counts existing keys, including repeated occurrences |
 | `LPUSH key value [value ...]` | Adds values at the left end of a list |
 | `RPUSH key value [value ...]` | Adds values at the right end of a list |
-| `BLPOP key timeout` | Removes from the left, waiting if the list is absent |
-| `BRPOP key timeout` | Removes from the right, waiting if the list is absent |
+| `BLPOP key [key ...] timeout` | Removes from the left of the first available list; waits if all are absent (max 5 keys) |
+| `BRPOP key [key ...] timeout` | Same key selection, removing from the right (max 5 keys) |
 
 Keys and string values are binary-safe and may be empty. Command names are
 case-insensitive. Other commands return an unknown-command error. Wrong argument
 counts return errors without changing stored values. Lists and strings share one
-keyspace. GET on a list, or a push/pop on a string, returns WRONGTYPE. SET replaces
+keyspace. GET on a list, or a push on a string, returns WRONGTYPE. Pops check
+keys from left to right: an encountered string returns WRONGTYPE, while an
+earlier ready list completes the pop without inspecting later keys. SET replaces
 an existing list with a string. Removing the last list item deletes its key.
 
 ### Try a blocking pop with two clients
@@ -111,8 +113,25 @@ For list order, `LPUSH jobs a b c` creates `[c, b, a]`; `BLPOP jobs 0` returns c
 and `BRPOP jobs 0` then returns a. A push replies with the list length after its
 entire batch was added, before waiting pops are served.
 
-At this stage a blocking pop accepts exactly one key. Multi-key calls return an
-explicit unsupported-stage error; support for up to five keys is still required.
+### Wait on several lists
+
+In client A, with both keys absent:
+
+```text
+BLPOP urgent normal 0
+```
+
+In client B, run `RPUSH normal task-2`. A receives `[normal, task-2]`. That
+request is now finished: a later push to `urgent` stays available for a new pop.
+
+If both lists already have items, `BLPOP urgent normal 0` chooses `urgent`,
+because keys are checked in argument order. `BRPOP` uses that same key order,
+but removes the rightmost item from the selected list. If every list is absent,
+whichever push first claims the waiting request supplies its single result.
+
+One call accepts one through five supplied keys. Repeating a key counts toward
+that limit but registers the request only once on that key. Six keys return an
+error. Timeout, disconnect and successful delivery remove all registrations.
 
 ### The assignment's SELECT restriction
 
@@ -131,8 +150,9 @@ netcat is not a supported request format. No pipelining behavior is promised.
 Start with `src/main.rs` for startup, then `src/server.rs` for the connection
 loop. `src/command.rs` contains each connection's session state, command
 validation and dispatch. `src/store.rs` owns the shared databases, typed values,
-FIFO waiting queues and locks. `src/blocking.rs` owns a waiting request's channel,
-timeout and cancellation cleanup. `src/protocol.rs` adapts the RESP2 library. `src/lib.rs` connects the modules and
+FIFO waiting queues, shared waiting-request records and locks. `src/blocking.rs`
+owns a waiting request's channel, timeout and cancellation cleanup.
+`src/protocol.rs` adapts the RESP2 library. `src/lib.rs` connects the modules and
 exposes the server for integration tests in `tests/server.rs`.
 
 ```text
@@ -157,8 +177,9 @@ close that connection; command errors allow another request on the connection.
 
 Every connection task owns its socket, receive buffer and `Session`. All tasks
 share one `Store` through `Arc`: cloning that handle shares ownership without
-copying the databases. Each database has a `HashMap` of string/list values and a map of FIFO waiting
-queues, protected by one standard `Mutex`. Lists use `VecDeque` for efficient
+copying the databases. Each database has a `HashMap` of string/list values,
+a map of FIFO waiting queues, and a map of request IDs to waiting requests,
+all protected by one standard `Mutex`. Lists use `VecDeque` for efficient
 operations at either end. Database operations are synchronous methods, keeping
 mutex guards out of async network operations.
 
@@ -176,8 +197,8 @@ function if that operation failed.
 ### How a blocking request waits
 
 ```text
-BLPOP on an absent key
-  lock DB -> check list -> register waiter -> unlock DB
+BLPOP urgent normal 0, with both keys absent
+  lock DB -> check keys in order -> register one request on both -> unlock DB
                                                   |
                                   await one-shot channel or deadline
                                                   |
@@ -186,20 +207,39 @@ RPUSH -> lock same DB -> add all values -> serve oldest waiters -> unlock DB
                                   waiting connection encodes/writes reply
 ```
 
-The empty check and registration happen under the same lock. A producer cannot
+All key checks and registrations happen under the same lock. A producer cannot
 push between them and leave the consumer asleep despite available data. The
 one-shot channel retains a result even if it arrives before the consumer awaits.
-It sends either an owned immutable value or a timeout result; there is no key
-polling loop and no extra task spawned per waiting request.
+It sends either an owned `Popped { key, value }` result or a timeout result.
+There is no key polling loop and no extra task spawned per waiting request.
 
-A `PendingPop` owns its registration. `Drop` removes any still-pending registration
-if the client disconnects or its task is cancelled. The connection awaits both
+Each key's FIFO queue contains request IDs. A separate map owns each waiting
+request once, including its unique keys, requested end, deadline and one-shot
+sender. For example:
+
+```text
+urgent queue: [42, ...]  ──┐
+                          ├── request 42: keys [urgent, normal], one sender
+normal queue: [42, ...]  ──┘
+```
+
+A push removes the oldest ID from its key queue, claims that request record,
+and removes the ID from its other key queues, all under the database lock.
+It then sends the key/value result. Another producer must acquire the same lock
+and cannot find that request a second time. Removing an ID preserves the FIFO
+order of the remaining clients. Duplicate keys do not create duplicate entries.
+
+A `PendingPop` owns the receiver and the responsibility to cancel its request ID.
+It does not own another sender or copy the request's data. `Drop` removes every
+still-pending registration if the client disconnects or its task is cancelled.
+The connection awaits both
 its pop result and socket input; EOF ends the connection and drops the pending
 wait. Sending another command while blocked is unsupported pipelining and closes
 that connection. No mutex is held during these async waits.
 
-A timeout removes the registration under the database lock. If a push already
-claimed it, the timeout keeps the completed channel result instead of consuming a
+A timeout removes the shared request and all key registrations under the
+database lock. If a push already claimed it, the timeout keeps the completed
+channel result instead of consuming a
 second item or reporting a false timeout. Pushes also skip expired waiters whose
 timers have not yet been polled. Cancelled waiters cannot consume future items.
 An item already popped before a disconnect can be lost to that client: popping
@@ -220,10 +260,12 @@ A command must take effect at one point between its request and reply:
 - `EXISTS`: all lookups occur under one lock, so the count describes a single
   database state. Duplicate keys are counted repeatedly.
 - `LPUSH`/`RPUSH`: add the complete batch under the lock, before serving waiters.
-- Immediate `BLPOP`/`BRPOP`: remove the selected item under the lock.
-- Waiting pop: remove its FIFO registration and successfully send the removed
-  value through its channel under the same lock. A failed send restores the item
-  to its original end before another waiter is considered.
+- Immediate `BLPOP`/`BRPOP`: check keys in order and remove the first available
+  item under one lock. No other command can change a key during that search.
+- Waiting pop: claim its shared request, remove all its registrations, then
+  successfully send the removed key/value through its channel under the same lock.
+  A failed send restores the item to its original end before another waiter is
+  considered.
 - Timeout: remove the registration without consuming data, or observe its expired
   deadline while holding that lock during a push. A prior successful delivery wins.
 
@@ -242,12 +284,21 @@ also cost time proportional to the bytes involved. GET retains its value using a
 cheap reference-count increment rather than copying the whole value under lock.
 This design has not been throughput- or latency-benchmarked.
 
-Deque end operations are amortized O(1). Pushes add N values in O(N), plus work
-for waiters served or skipped. Each waiter is dequeued once. Successful waiting
-pops do not scan the remaining queue during cleanup. Removing a cancelled or
-timed-out registration scans that key's waiting queue (O(W) for W registrations);
-this is a deliberate simple-bookkeeping tradeoff, not a constant-time claim.
-Multi-key waiting and its linearizability argument remain for the next stage.
+Deque end operations are amortized O(1). Immediate blocking pops inspect up to K
+keys in O(K) expected map lookups, with K capped at five. Duplicate-key removal
+uses a small O(K²) comparison pass when registering, with the same five-key cap.
+
+Pushes add N values in O(N), plus work for waiting requests served or skipped and
+their other queue registrations. Claiming a request record takes expected O(1),
+but removing its entries scans its watched queues. If their lengths are W1 through
+WK, cancellation/timeout cleanup costs O(K + W1 + ... + WK). During successful
+push delivery, the serving queue's ID was already popped in O(1), so only the
+other queues are scanned. A completed single-key pop needs no queue scan.
+
+The five-key cap bounds how many queues are touched; it does not bound the number
+of clients in them. These scans are the chosen bookkeeping tradeoff and can hold
+a database lock longer with many waiters. They are not a constant-time claim or
+a throughput guarantee. An indexed queue design could reduce removal costs.
 
 ## Checks
 
@@ -265,6 +316,10 @@ a stalled client alongside an active client, cross-client reads after completed
 writes, and concurrent overwrites/readers checking for torn values. List tests cover both
 ends, batch order, type errors, SET overwriting a list, empty-key removal, timeout
 wire types, database isolation and producer progress while another client waits.
+Multi-key tests cover argument order, five-key limits, duplicate/binary/empty keys,
+ordered type errors, overlapping FIFO waits and removal of all registrations.
+A two-producer race checks that one request receives one item and the other item
+remains available; either producer is allowed to win.
 
 TCP tests use OS-assigned ports, bounded response waits, and a barrier to start
 competing read/write clients. Unit tests use Tokio's paused clock to check timeout
@@ -275,5 +330,4 @@ TCP helpers live in `tests/common/mod.rs`; store race tests live in
 `src/store/tests.rs`.
 
 Tests provide regression evidence; they are not an automatic exhaustive
-linearizability checker. Multi-key blocking pops and final cross-stage auditing
-remain outside the currently implemented/tested scope.
+linearizability checker. Final cross-stage auditing and demo preparation remain.

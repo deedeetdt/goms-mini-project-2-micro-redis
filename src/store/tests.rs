@@ -4,7 +4,7 @@ use tokio::time::advance;
 
 fn queued(store: &Arc<Store>, side: Side, deadline: Option<Instant>) -> PendingPop {
     match store
-        .begin_pop(0, Bytes::from_static(b"jobs"), side, deadline)
+        .begin_pop(0, vec![Bytes::from_static(b"jobs")], side, deadline)
         .unwrap()
     {
         PopAttempt::Waiting(pending) => pending,
@@ -14,10 +14,10 @@ fn queued(store: &Arc<Store>, side: Side, deadline: Option<Instant>) -> PendingP
 
 fn ready(store: &Arc<Store>, side: Side) -> Bytes {
     match store
-        .begin_pop(0, Bytes::from_static(b"jobs"), side, None)
+        .begin_pop(0, vec![Bytes::from_static(b"jobs")], side, None)
         .unwrap()
     {
-        PopAttempt::Ready(value) => value,
+        PopAttempt::Ready(popped) => popped.value,
         PopAttempt::Waiting(_) => panic!("expected an available item"),
     }
 }
@@ -66,8 +66,8 @@ async fn fifo_waiters_see_the_whole_push_and_their_requested_ends() {
             .unwrap(),
         3
     );
-    assert_eq!(first.wait().await.unwrap().as_ref(), b"c");
-    assert_eq!(second.wait().await.unwrap().as_ref(), b"a");
+    assert_eq!(first.wait().await.unwrap().value.as_ref(), b"c");
+    assert_eq!(second.wait().await.unwrap().value.as_ref(), b"a");
     assert_eq!(ready(&store, Side::Left).as_ref(), b"b");
     assert_eq!(store.exists(0, &[b"jobs".to_vec()]), 0);
     assert_eq!(store.waiter_count(0, b"jobs"), 0);
@@ -88,7 +88,7 @@ async fn zero_timeout_wait_and_delivery_before_await_do_not_lose_wakeups() {
         )
         .unwrap();
     // The channel retains the result even though this client has not awaited it yet.
-    assert_eq!(pending.wait().await.unwrap().as_ref(), b"value");
+    assert_eq!(pending.wait().await.unwrap().value.as_ref(), b"value");
 }
 
 #[tokio::test(start_paused = true)]
@@ -142,7 +142,7 @@ async fn successful_push_wins_even_if_the_client_polls_after_its_deadline() {
         )
         .unwrap();
     advance(Duration::from_secs(2)).await;
-    assert_eq!(pending.wait().await.unwrap().as_ref(), b"claimed");
+    assert_eq!(pending.wait().await.unwrap().value.as_ref(), b"claimed");
     assert_eq!(store.exists(0, &[b"jobs".to_vec()]), 0);
 }
 
@@ -161,7 +161,7 @@ async fn cancelled_oldest_waiter_is_removed_and_next_waiter_keeps_priority() {
             Side::Right,
         )
         .unwrap();
-    assert_eq!(second.wait().await.unwrap().as_ref(), b"next");
+    assert_eq!(second.wait().await.unwrap().value.as_ref(), b"next");
     assert_eq!(store.waiter_count(0, b"jobs"), 0);
 }
 
@@ -204,7 +204,7 @@ async fn expired_oldest_waiter_yields_to_the_next_live_waiter() {
         )
         .unwrap();
     assert!(first.wait().await.is_none());
-    assert_eq!(second.wait().await.unwrap().as_ref(), b"live");
+    assert_eq!(second.wait().await.unwrap().value.as_ref(), b"live");
     assert_eq!(store.waiter_count(0, b"jobs"), 0);
 }
 
@@ -222,13 +222,241 @@ async fn available_item_is_popped_immediately_even_with_an_elapsed_deadline() {
     let attempt = store
         .begin_pop(
             0,
-            Bytes::from_static(b"jobs"),
+            vec![Bytes::from_static(b"jobs")],
             Side::Left,
             Some(Instant::now()),
         )
         .unwrap();
     match attempt {
-        PopAttempt::Ready(value) => assert_eq!(value.as_ref(), b"ready"),
+        PopAttempt::Ready(popped) => assert_eq!(popped.value.as_ref(), b"ready"),
         PopAttempt::Waiting(_) => panic!("available data must not wait for a timer"),
     }
+}
+
+fn queued_on(
+    store: &Arc<Store>,
+    keys: &[&[u8]],
+    side: Side,
+    deadline: Option<Instant>,
+) -> PendingPop {
+    match store
+        .begin_pop(
+            0,
+            keys.iter().map(|key| Bytes::copy_from_slice(key)).collect(),
+            side,
+            deadline,
+        )
+        .unwrap()
+    {
+        PopAttempt::Waiting(pending) => pending,
+        PopAttempt::Ready(_) => panic!("expected registration on absent keys"),
+    }
+}
+
+fn push_item(store: &Store, key: &'static [u8], value: &'static [u8]) {
+    assert_eq!(
+        store
+            .push(
+                0,
+                Bytes::from_static(key),
+                vec![Bytes::from_static(value)],
+                Side::Right
+            )
+            .unwrap(),
+        1
+    );
+}
+
+fn assert_no_waiters(store: &Store) {
+    let db = store.databases[0].lock().unwrap();
+    assert!(db.waiters.is_empty(), "request record leaked");
+    assert!(db.waiters_by_key.is_empty(), "key registration leaked");
+}
+
+async fn delivered(pending: PendingPop) -> Popped {
+    tokio::time::timeout(Duration::from_secs(3), pending.wait())
+        .await
+        .expect("request did not complete")
+        .expect("unexpected pop timeout")
+}
+
+#[tokio::test(start_paused = true)]
+async fn duplicate_keys_register_once_and_success_removes_all_five_queues() {
+    let store = Arc::new(Store::default());
+    let pending = queued_on(&store, &[b"a", b"a", b"b", b"c", b"d"], Side::Right, None);
+    assert_eq!(store.waiter_count(0, b"a"), 1);
+    assert_eq!(store.databases[0].lock().unwrap().waiters.len(), 1);
+    drop(pending);
+    assert_no_waiters(&store);
+
+    let pending = queued_on(&store, &[b"a", b"b", b"c", b"d", b"e"], Side::Right, None);
+    for key in [b"a", b"b", b"c", b"d", b"e"] {
+        assert_eq!(store.waiter_count(0, key), 1);
+    }
+    push_item(&store, b"e", b"chosen");
+    // Cleanup is synchronous; it must precede polling the receiver.
+    assert_no_waiters(&store);
+    let popped = delivered(pending).await;
+    assert_eq!(popped.key.as_ref(), b"e");
+    assert_eq!(popped.value.as_ref(), b"chosen");
+}
+
+#[tokio::test(start_paused = true)]
+async fn overlapping_waits_keep_fifo_priority_and_only_receive_one_item_each() {
+    let store = Arc::new(Store::default());
+    let oldest = queued_on(&store, &[b"a", b"b"], Side::Left, None);
+    let middle = queued_on(&store, &[b"b", b"c"], Side::Right, None);
+    let newest = queued_on(&store, &[b"a", b"c"], Side::Left, None);
+    store
+        .push(
+            0,
+            Bytes::from_static(b"b"),
+            vec![Bytes::from_static(b"left"), Bytes::from_static(b"right")],
+            Side::Right,
+        )
+        .unwrap();
+    let first = delivered(oldest).await;
+    let second = delivered(middle).await;
+    assert_eq!(
+        (first.key.as_ref(), first.value.as_ref()),
+        (b"b".as_slice(), b"left".as_slice())
+    );
+    assert_eq!(
+        (second.key.as_ref(), second.value.as_ref()),
+        (b"b".as_slice(), b"right".as_slice())
+    );
+    assert_eq!(store.waiter_count(0, b"a"), 1);
+    assert_eq!(store.waiter_count(0, b"c"), 1);
+    push_item(&store, b"a", b"third");
+    assert_eq!(delivered(newest).await.value.as_ref(), b"third");
+    push_item(&store, b"c", b"kept");
+    assert_eq!(store.exists(0, &[b"c".to_vec()]), 1);
+    assert_no_waiters(&store);
+}
+
+#[tokio::test(start_paused = true)]
+async fn timeout_and_drop_remove_every_key_without_affecting_other_waiters() {
+    let store = Arc::new(Store::default());
+    let timed = queued_on(
+        &store,
+        &[b"a", b"b", b"c"],
+        Side::Left,
+        Some(Instant::now() + Duration::from_secs(1)),
+    );
+    let cancelled = queued_on(&store, &[b"b", b"c"], Side::Left, None);
+    let live = queued_on(&store, &[b"a", b"c"], Side::Left, None);
+    drop(cancelled);
+    assert!(timed.wait().await.is_none());
+    assert_eq!(store.waiter_count(0, b"a"), 1);
+    assert_eq!(store.waiter_count(0, b"b"), 0);
+    assert_eq!(store.waiter_count(0, b"c"), 1);
+    push_item(&store, b"b", b"kept");
+    push_item(&store, b"c", b"live");
+    assert_eq!(delivered(live).await.value.as_ref(), b"live");
+    assert_eq!(store.exists(0, &[b"b".to_vec()]), 1);
+    assert_no_waiters(&store);
+}
+
+#[tokio::test(start_paused = true)]
+async fn expiry_observed_by_a_push_cleans_other_keys_before_serving_next_waiter() {
+    let store = Arc::new(Store::default());
+    let expired = queued_on(
+        &store,
+        &[b"a", b"b"],
+        Side::Left,
+        Some(Instant::now() + Duration::from_secs(1)),
+    );
+    let live = queued_on(&store, &[b"b", b"c"], Side::Left, None);
+    advance(Duration::from_secs(2)).await;
+    push_item(&store, b"b", b"live");
+    assert!(expired.wait().await.is_none());
+    assert_eq!(delivered(live).await.value.as_ref(), b"live");
+    assert_no_waiters(&store);
+    push_item(&store, b"a", b"kept");
+    assert_eq!(store.exists(0, &[b"a".to_vec()]), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn multi_key_delivery_wins_before_deadline_even_when_polled_late() {
+    let store = Arc::new(Store::default());
+    let pending = queued_on(
+        &store,
+        &[b"a", b"b"],
+        Side::Left,
+        Some(Instant::now() + Duration::from_secs(1)),
+    );
+    push_item(&store, b"b", b"claimed");
+    advance(Duration::from_secs(2)).await;
+    let popped = delivered(pending).await;
+    assert_eq!(
+        (popped.key.as_ref(), popped.value.as_ref()),
+        (b"b".as_slice(), b"claimed".as_slice())
+    );
+    assert_no_waiters(&store);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_pushes_to_different_keys_claim_one_request_once() {
+    // Every request is registered before two OS threads compete for its DB lock.
+    // Either key may win; the other item must remain available exactly once.
+    for _ in 0..20 {
+        let store = Arc::new(Store::default());
+        let pending = queued_on(&store, &[b"a", b"b"], Side::Left, None);
+        let barrier = Arc::new(std::sync::Barrier::new(3));
+        let (finished, received) = mpsc::channel();
+        let mut workers = Vec::new();
+        for (key, value) in [(b"a".as_slice(), b"one".as_slice()), (b"b", b"two")] {
+            let store = Arc::clone(&store);
+            let barrier = Arc::clone(&barrier);
+            let finished = finished.clone();
+            workers.push(thread::spawn(move || {
+                barrier.wait();
+                push_item(&store, key, value);
+                finished.send(()).unwrap();
+            }));
+        }
+        barrier.wait();
+        for _ in 0..2 {
+            received
+                .recv_timeout(Duration::from_secs(3))
+                .expect("push failed to finish");
+        }
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        let first = delivered(pending).await;
+        assert_no_waiters(&store);
+        let PopAttempt::Ready(second) = store
+            .begin_pop(
+                0,
+                vec![Bytes::from_static(b"a"), Bytes::from_static(b"b")],
+                Side::Left,
+                None,
+            )
+            .unwrap()
+        else {
+            panic!("losing push lost its item");
+        };
+        let mut results = vec![(first.key, first.value), (second.key, second.value)];
+        results.sort();
+        assert_eq!(
+            results,
+            vec![
+                (Bytes::from_static(b"a"), Bytes::from_static(b"one")),
+                (Bytes::from_static(b"b"), Bytes::from_static(b"two"))
+            ]
+        );
+        assert_eq!(store.exists(0, &[b"a".to_vec(), b"b".to_vec()]), 0);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn string_at_one_watched_key_does_not_prevent_delivery_from_another_key() {
+    let store = Arc::new(Store::default());
+    let pending = queued_on(&store, &[b"a", b"b"], Side::Left, None);
+    store.set(0, b"a".to_vec(), Bytes::from_static(b"text"));
+    push_item(&store, b"b", b"item");
+    assert_eq!(delivered(pending).await.key.as_ref(), b"b");
+    assert_eq!(store.get(0, b"a").unwrap().unwrap().as_ref(), b"text");
+    assert_no_waiters(&store);
 }

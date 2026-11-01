@@ -11,7 +11,7 @@ use crate::{
 
 pub enum Execution {
     Reply(BytesFrame),
-    Blocked { key: Bytes, pending: PendingPop },
+    Blocked(PendingPop),
 }
 
 // Each connection owns its own Session. The Store is shared by all connections.
@@ -121,9 +121,10 @@ impl Session {
         if arguments.len() < 3 {
             return Execution::Reply(wrong_arity(command));
         }
-        if arguments.len() != 3 {
+        let key_count = arguments.len() - 2; // Exclude command name and timeout.
+        if key_count > 5 {
             return Execution::Reply(BytesFrame::Error(
-                "ERR only single-key blocking pops are supported at this stage".into(),
+                "ERR blocking pops accept at most 5 keys".into(),
             ));
         }
         let timeout = arguments.pop().expect("pop has a timeout");
@@ -131,10 +132,10 @@ impl Session {
             Ok(deadline) => deadline,
             Err(error) => return Execution::Reply(error),
         };
-        let key = Bytes::from(arguments.pop().expect("pop has a key"));
-        match store.begin_pop(self.database, key.clone(), side, deadline) {
-            Ok(PopAttempt::Ready(value)) => Execution::Reply(pop_reply(key, value)),
-            Ok(PopAttempt::Waiting(pending)) => Execution::Blocked { key, pending },
+        let keys = arguments.into_iter().skip(1).map(Bytes::from).collect();
+        match store.begin_pop(self.database, keys, side, deadline) {
+            Ok(PopAttempt::Ready(popped)) => Execution::Reply(pop_reply(popped.key, popped.value)),
+            Ok(PopAttempt::Waiting(pending)) => Execution::Blocked(pending),
             Err(_) => Execution::Reply(wrong_type()),
         }
     }

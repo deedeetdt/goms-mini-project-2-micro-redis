@@ -47,7 +47,7 @@ async fn serve_connection(mut socket: TcpStream, store: Arc<Store>) -> io::Resul
         // the result registers a waiting pop instead of producing a reply.
         let response_bytes = match session.execute(arguments, &store) {
             Execution::Reply(reply) => protocol::encode_reply(&reply)?,
-            Execution::Blocked { key, pending } => {
+            Execution::Blocked(pending) => {
                 if !buffer.is_empty() {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -64,7 +64,7 @@ async fn serve_connection(mut socket: TcpStream, store: Arc<Store>) -> io::Resul
                     }
                 };
                 match value {
-                    Some(value) => protocol::encode_reply(&pop_reply(key, value))?,
+                    Some(popped) => protocol::encode_reply(&pop_reply(popped.key, popped.value))?,
                     None => protocol::encode_null_array(),
                 }
             }
@@ -122,12 +122,15 @@ mod tests {
         let store = Arc::new(Store::default());
         let task = tokio::spawn(serve_connection(socket, Arc::clone(&store)));
         client
-            .write_all(b"*3\r\n$5\r\nBLPOP\r\n$4\r\njobs\r\n$1\r\n0\r\n")
+            .write_all(b"*7\r\n$5\r\nBLPOP\r\n$4\r\njobs\r\n$1\r\na\r\n$1\r\nb\r\n$1\r\nc\r\n$1\r\nd\r\n$1\r\n0\r\n")
             .await
             .unwrap();
         // Observe registration, rather than relying on a sleep to guess ordering.
         timeout(Duration::from_secs(3), async {
-            while store.waiter_count(0, b"jobs") != 1 {
+            while [b"jobs".as_slice(), b"a", b"b", b"c", b"d"]
+                .iter()
+                .any(|key| store.waiter_count(0, key) != 1)
+            {
                 tokio::task::yield_now().await;
             }
         })
@@ -145,7 +148,9 @@ mod tests {
             .unwrap()
             .unwrap()
             .unwrap();
-        assert_eq!(store.waiter_count(0, b"jobs"), 0);
+        for key in [b"jobs".as_slice(), b"a", b"b", b"c", b"d"] {
+            assert_eq!(store.waiter_count(0, key), 0);
+        }
         store
             .push(
                 0,
@@ -155,10 +160,10 @@ mod tests {
             )
             .unwrap();
         match store
-            .begin_pop(0, Bytes::from_static(b"jobs"), Side::Left, None)
+            .begin_pop(0, vec![Bytes::from_static(b"jobs")], Side::Left, None)
             .unwrap()
         {
-            PopAttempt::Ready(value) => assert_eq!(value.as_ref(), b"kept"),
+            PopAttempt::Ready(popped) => assert_eq!(popped.value.as_ref(), b"kept"),
             PopAttempt::Waiting(_) => panic!("disconnected client consumed a later item"),
         }
     }
@@ -168,6 +173,8 @@ mod tests {
         let (store, _client, task) = waiting_connection().await;
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
-        assert_eq!(store.waiter_count(0, b"jobs"), 0);
+        for key in [b"jobs".as_slice(), b"a", b"b", b"c", b"d"] {
+            assert_eq!(store.waiter_count(0, key), 0);
+        }
     }
 }
