@@ -6,6 +6,9 @@ use std::{
 use bytes::Bytes;
 use tokio::{sync::oneshot, time::Instant};
 
+mod waiters;
+use waiters::Waiters;
+
 use crate::blocking::PendingPop;
 
 pub const DATABASE_COUNT: usize = 16;
@@ -53,41 +56,10 @@ pub enum PopAttempt {
     Waiting(PendingPop),
 }
 
-struct Waiter {
-    keys: Vec<Bytes>,
-    side: Side,
-    deadline: Option<Instant>,
-    sender: oneshot::Sender<Option<Popped>>,
-}
-
 #[derive(Default)]
 struct Database {
     entries: HashMap<Bytes, Value>,
-    // Each queue holds request IDs. The request and its sender are owned once.
-    waiters_by_key: HashMap<Bytes, VecDeque<u64>>,
-    waiters: HashMap<u64, Waiter>,
-    next_waiter_id: u64,
-}
-
-impl Database {
-    // Called only under this database's mutex. Removing the single request record
-    // claims the wait, and removing its queue entries prevents a second delivery.
-    // A push has already popped the ID from popped_key, so skip scanning that queue.
-    fn take_waiter(&mut self, id: u64, popped_key: Option<&Bytes>) -> Option<Waiter> {
-        let waiter = self.waiters.remove(&id)?;
-        for key in &waiter.keys {
-            if popped_key == Some(key) {
-                continue;
-            }
-            if let Some(queue) = self.waiters_by_key.get_mut(key) {
-                queue.retain(|queued_id| *queued_id != id);
-                if queue.is_empty() {
-                    self.waiters_by_key.remove(key);
-                }
-            }
-        }
-        Some(waiter)
-    }
+    waiters: Waiters,
 }
 
 pub struct Store {
@@ -162,19 +134,9 @@ impl Store {
         // Redis replies with the length after the whole push, before serving pops.
         let length = list.len();
         while matches!(db.entries.get(&key), Some(Value::List(list)) if !list.is_empty()) {
-            let Some(id) = db
-                .waiters_by_key
-                .get_mut(&key)
-                .and_then(VecDeque::pop_front)
-            else {
+            let Some(waiter) = db.waiters.take_first(&key) else {
                 break;
             };
-            if db.waiters_by_key[&key].is_empty() {
-                db.waiters_by_key.remove(&key);
-            }
-            let waiter = db
-                .take_waiter(id, Some(&key))
-                .expect("queued IDs refer to registered requests");
             if waiter.sender.is_closed() {
                 continue;
             }
@@ -241,24 +203,8 @@ impl Store {
                 unique_keys.push(key);
             }
         }
-        let id = db.next_waiter_id;
-        db.next_waiter_id = id.checked_add(1).expect("waiter ID space exhausted");
         let (sender, receiver) = oneshot::channel();
-        for key in &unique_keys {
-            db.waiters_by_key
-                .entry(key.clone())
-                .or_default()
-                .push_back(id);
-        }
-        db.waiters.insert(
-            id,
-            Waiter {
-                keys: unique_keys,
-                side,
-                deadline,
-                sender,
-            },
-        );
+        let id = db.waiters.register(unique_keys, side, deadline, sender);
         let pending = PendingPop::new(Arc::clone(self), database, id, receiver, deadline);
         Ok(PopAttempt::Waiting(pending))
     }
@@ -267,14 +213,15 @@ impl Store {
         self.databases[database]
             .lock()
             .expect("database lock poisoned")
-            .take_waiter(id, None)
+            .waiters
+            .remove(id)
             .is_some()
     }
 
     #[cfg(test)]
     pub fn waiter_count(&self, database: usize, key: &[u8]) -> usize {
         let db = self.databases[database].lock().unwrap();
-        db.waiters_by_key.get(key).map_or(0, VecDeque::len)
+        db.waiters.count_for(key)
     }
 }
 

@@ -150,7 +150,8 @@ netcat is not a supported request format. No pipelining behavior is promised.
 Start with `src/main.rs` for startup, then `src/server.rs` for the connection
 loop. `src/command.rs` contains each connection's session state, command
 validation and dispatch. `src/store.rs` owns the shared databases, typed values,
-FIFO waiting queues, shared waiting-request records and locks. `src/blocking.rs`
+shared waiting-request records and locks. `src/store/waiters.rs` keeps indexed
+FIFO links and request records. `src/blocking.rs`
 owns a waiting request's channel, timeout and cancellation cleanup.
 `src/protocol.rs` adapts the RESP2 library. `src/lib.rs` connects the modules and
 exposes the server for integration tests in `tests/server.rs`.
@@ -213,9 +214,10 @@ one-shot channel retains a result even if it arrives before the consumer awaits.
 It sends either an owned `Popped { key, value }` result or a timeout result.
 There is no key polling loop and no extra task spawned per waiting request.
 
-Each key's FIFO queue contains request IDs. A separate map owns each waiting
-request once, including its unique keys, requested end, deadline and one-shot
-sender. For example:
+Each key's FIFO queue stores its first and last request IDs. A separate map
+owns each waiting request once, including its requested end, deadline and
+one-shot sender. Each watched key has a link recording the previous and next
+request IDs on that key. For example:
 
 ```text
 urgent queue: [42, ...]  ──┐
@@ -223,8 +225,10 @@ urgent queue: [42, ...]  ──┐
 normal queue: [42, ...]  ──┘
 ```
 
-A push removes the oldest ID from its key queue, claims that request record,
-and removes the ID from its other key queues, all under the database lock.
+A push claims the oldest request record and removes its links from every
+watched queue, all under the database lock. For a link `10 -> 42 -> 73`, removing
+42 connects 10 directly to 73. It updates the queue's ends when needed and removes
+an empty queue. It does not search through the other waiting clients.
 It then sends the key/value result. Another producer must acquire the same lock
 and cannot find that request a second time. Removing an ID preserves the FIFO
 order of the remaining clients. Duplicate keys do not create duplicate entries.
@@ -232,16 +236,14 @@ order of the remaining clients. Duplicate keys do not create duplicate entries.
 A `PendingPop` owns the receiver and the responsibility to cancel its request ID.
 It does not own another sender or copy the request's data. `Drop` removes every
 still-pending registration if the client disconnects or its task is cancelled.
-The connection awaits both
-its pop result and socket input; EOF ends the connection and drops the pending
-wait. Sending another command while blocked is unsupported pipelining and closes
+The connection awaits both its pop result and socket input; EOF ends the
+connection and drops the pending wait. Sending another command while blocked is unsupported pipelining and closes
 that connection. No mutex is held during these async waits.
 
 A timeout removes the shared request and all key registrations under the
 database lock. If a push already claimed it, the timeout keeps the completed
-channel result instead of consuming a
-second item or reporting a false timeout. Pushes also skip expired waiters whose
-timers have not yet been polled. Cancelled waiters cannot consume future items.
+channel result instead of consuming a second item or reporting a false timeout.
+Pushes also skip expired waiters whose timers have not yet been polled. Cancelled waiters cannot consume future items.
 An item already popped before a disconnect can be lost to that client: popping
 is not an acknowledgement-based reliable-delivery protocol.
 
@@ -288,17 +290,19 @@ Deque end operations are amortized O(1). Immediate blocking pops inspect up to K
 keys in O(K) expected map lookups, with K capped at five. Duplicate-key removal
 uses a small O(K²) comparison pass when registering, with the same five-key cap.
 
-Pushes add N values in O(N), plus work for waiting requests served or skipped and
-their other queue registrations. Claiming a request record takes expected O(1),
-but removing its entries scans its watched queues. If their lengths are W1 through
-WK, cancellation/timeout cleanup costs O(K + W1 + ... + WK). During successful
-push delivery, the serving queue's ID was already popped in O(1), so only the
-other queues are scanned. A completed single-key pop needs no queue scan.
+Waiter removal looks up the request once and visits its K watched keys. For each
+key it updates at most two known neighbors by request ID. Finding that key's link
+inside a neighbor checks at most five entries, because every request has the
+same five-key cap. With this fixed cap, removal uses expected O(K) bookkeeping
+independent of the number of waiting clients. No FIFO scan or stale registration
+is left behind. This uses safe Rust and no additional dependency.
 
-The five-key cap bounds how many queues are touched; it does not bound the number
-of clients in them. These scans are the chosen bookkeeping tradeoff and can hold
-a database lock longer with many waiters. They are not a constant-time claim or
-a throughput guarantee. An indexed queue design could reduce removal costs.
+Pushes add N values in O(N), plus bounded key-link bookkeeping for each waiting
+request served or skipped. For R such requests, state processing is expected
+O(N + R*K) with K at most five. Serving blocked clients is additional work beyond
+inserting list elements; each completed request is claimed once. Timeout and
+cancellation also use indexed removal. Allocation, hashing payload bytes and
+network copies have their usual separate costs.
 
 ## Checks
 
@@ -318,6 +322,8 @@ ends, batch order, type errors, SET overwriting a list, empty-key removal, timeo
 wire types, database isolation and producer progress while another client waits.
 Multi-key tests cover argument order, five-key limits, duplicate/binary/empty keys,
 ordered type errors, overlapping FIFO waits and removal of all registrations.
+Indexed-queue tests check head/middle/tail removal, bidirectional links and
+mixed cancellation/delivery against a simple FIFO model.
 A two-producer race checks that one request receives one item and the other item
 remains available; either producer is allowed to win.
 
@@ -327,7 +333,7 @@ races without wall-clock sleeps. They register waiters explicitly to test FIFO
 order and delivery before awaiting. Disconnect/cancellation tests observe actual
 registration before closing the socket or aborting its connection task. Shared
 TCP helpers live in `tests/common/mod.rs`; store race tests live in
-`src/store/tests.rs`.
+`src/store/tests.rs`; queue-link tests live in `src/store/waiters/tests.rs`.
 
 Tests provide regression evidence; they are not an automatic exhaustive
 linearizability checker. Final cross-stage auditing and demo preparation remain.
