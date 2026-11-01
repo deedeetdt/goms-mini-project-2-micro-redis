@@ -194,9 +194,57 @@ fn parse_deadline(argument: &[u8]) -> Result<Option<Instant>, BytesFrame> {
     }
     // Redis zero means wait indefinitely; a tiny positive timeout still expires.
     if seconds == 0.0 {
+        // Parsing 1e-400 rounds to zero. A nonzero digit before the exponent
+        // means underflow, not the literal zero that Redis uses for no deadline.
+        let mantissa = text
+            .split(['e', 'E'])
+            .next()
+            .expect("parsed number has digits");
+        if mantissa.bytes().any(|digit| matches!(digit, b'1'..=b'9')) {
+            return Err(invalid());
+        }
         return Ok(None);
     }
     let duration = Duration::try_from_secs_f64(seconds).map_err(|_| invalid())?;
     let deadline = Instant::now().checked_add(duration).ok_or_else(invalid)?;
     Ok(Some(deadline))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn underflow_is_an_error_instead_of_an_indefinite_wait() {
+        for argument in [b"1e-400".as_slice(), b"1e-324", b"-1e-400", b"-1e-324"] {
+            assert!(parse_deadline(argument).is_err(), "accepted {argument:?}");
+        }
+    }
+
+    #[test]
+    fn exact_zero_allows_signs_and_exponent_notation() {
+        for argument in [
+            b"0".as_slice(),
+            b"+0",
+            b"-0",
+            b"0.000",
+            b"0e-400",
+            b"-0.00e9",
+        ] {
+            assert!(
+                matches!(parse_deadline(argument), Ok(None)),
+                "rejected {argument:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn tiny_representable_positive_timeout_is_finite() {
+        for argument in [b"5e-324".as_slice(), b"1e-12"] {
+            assert!(
+                matches!(parse_deadline(argument), Ok(Some(_))),
+                "made {argument:?} indefinite"
+            );
+        }
+    }
 }

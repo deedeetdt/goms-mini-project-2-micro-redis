@@ -155,3 +155,21 @@ async fn multi_key_wait_does_not_take_items_from_another_database() {
     )
     .await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn timeout_underflow_is_an_error_and_the_connection_remains_usable() {
+    let server = TestServer::start().await;
+    let mut client = server.connect().await;
+    for argument in [b"1e-400".as_slice(), b"1e-324", b"-1e-400"] {
+        for command in [b"BLPOP".as_slice(), b"BRPOP"] {
+            check_command(
+                &mut client,
+                &[command, b"a", b"b", argument],
+                b"-ERR timeout must be a finite non-negative number of seconds\r\n",
+            )
+            .await;
+        }
+    }
+    check_command(&mut client, &[b"PING"], b"+PONG\r\n").await;
+    check_command(&mut client, &[b"BLPOP", b"a", b"b", b"5e-324"], b"*-1\r\n").await;
+}

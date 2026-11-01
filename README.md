@@ -107,7 +107,10 @@ In client B, `EXISTS jobs` now returns 0. `BLPOP jobs 0.25` waits for about a
 quarter second and returns `(nil)` if no item arrives. Zero timeout waits
 indefinitely; finite non-negative floating-point timeouts are accepted when
 representable. Negative, non-finite, malformed and overflowing values return an
-error. Scheduling and timer resolution affect when a timeout reply is observed.
+error. A nonzero number too small to represent, such as `1e-400`, also returns
+an error; it must not accidentally become an infinite wait. Exact zero forms
+such as `0`, `-0` and `0e-400` still mean wait indefinitely. Scheduling and timer
+resolution affect when a timeout reply is observed.
 
 For list order, `LPUSH jobs a b c` creates `[c, b, a]`; `BLPOP jobs 0` returns c,
 and `BRPOP jobs 0` then returns a. A push replies with the list length after its
@@ -323,7 +326,8 @@ wire types, database isolation and producer progress while another client waits.
 Multi-key tests cover argument order, five-key limits, duplicate/binary/empty keys,
 ordered type errors, overlapping FIFO waits and removal of all registrations.
 Indexed-queue tests check head/middle/tail removal, bidirectional links and
-mixed cancellation/delivery against a simple FIFO model.
+mixed cancellation/delivery against a simple FIFO model. Timeout parsing tests
+separate numeric underflow, exact zero and tiny representable positive values.
 A two-producer race checks that one request receives one item and the other item
 remains available; either producer is allowed to win.
 
