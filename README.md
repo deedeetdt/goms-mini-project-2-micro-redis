@@ -19,6 +19,24 @@ The server prints `Listening on 127.0.0.1:6380`. Without `--port`, it uses `6379
 It listens on loopback for local clients. `--help` prints usage. Stop it with
 Ctrl-C. If a port is already in use, choose another port.
 
+For a client on another computer, explicitly select the server computer's LAN
+IPv4 address with `--host`. For example, replace `192.168.1.10` below with its
+actual address:
+
+```sh
+cargo run --locked -- --host 192.168.1.10 --port 6380
+```
+
+The other computer connects to that same address and port:
+
+```sh
+redis-cli -2 -h 192.168.1.10 -p 6380 PING
+```
+
+Expected: `PONG`. The network must allow connections between the computers.
+The default remains local-only. `--host` selects one address; `0.0.0.0` is
+unsupported. This service has no authentication, so use a trusted local network.
+
 All databases belong to the server, so closing a client does not delete data.
 Stopping the server loses all data; persistence is outside the assignment scope.
 

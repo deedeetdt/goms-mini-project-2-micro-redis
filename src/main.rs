@@ -1,14 +1,21 @@
-use std::{env, io, process};
+use std::{env, io, net::Ipv4Addr, process};
 
 use micro_redis::server;
 use tokio::net::TcpListener;
 
-const USAGE: &str = "Usage: micro-redis [--port PORT]\nDefault: 127.0.0.1:6379";
+const USAGE: &str =
+    "Usage: micro-redis [--host IPV4_ADDRESS] [--port PORT]\nDefault: 127.0.0.1:6379";
+
+#[derive(Debug, PartialEq, Eq)]
+struct Options {
+    host: Ipv4Addr,
+    port: u16,
+}
 
 #[tokio::main(flavor = "multi_thread")]
 async fn main() -> io::Result<()> {
-    let port = match parse_port(env::args().skip(1)) {
-        Ok(Some(port)) => port,
+    let options = match parse_options(env::args().skip(1)) {
+        Ok(Some(options)) => options,
         Ok(None) => {
             println!("{USAGE}");
             return Ok(());
@@ -19,36 +26,49 @@ async fn main() -> io::Result<()> {
         }
     };
 
-    let listener = TcpListener::bind(("127.0.0.1", port)).await?;
+    let listener = TcpListener::bind((options.host, options.port)).await?;
     println!("Listening on {}", listener.local_addr()?);
     server::serve(listener).await
 }
 
-// Some(port) starts the server; None prints help without starting it.
-fn parse_port(mut args: impl Iterator<Item = String>) -> Result<Option<u16>, String> {
-    match args.next().as_deref() {
-        None => Ok(Some(6379)),
-        Some("--help" | "-h") if args.next().is_none() => Ok(None),
-        Some("--port") => {
-            let value = args.next().ok_or("--port requires a number")?;
-            let port = value
-                .parse()
-                .map_err(|_| "port must be an integer from 0 to 65535")?;
-            if args.next().is_some() {
-                return Err("unexpected extra argument".into());
+// Defaults stay local. LAN access requires naming one address explicitly.
+// None prints help without starting a server.
+fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, String> {
+    let mut options = Options {
+        host: Ipv4Addr::LOCALHOST,
+        port: 6379,
+    };
+    while let Some(argument) = args.next() {
+        match argument.as_str() {
+            "--port" => {
+                let value = args.next().ok_or("--port requires a number")?;
+                options.port = value
+                    .parse()
+                    .map_err(|_| "port must be an integer from 0 to 65535")?;
             }
-            Ok(Some(port))
+            "--host" => {
+                let value = args.next().ok_or("--host requires an IPv4 address")?;
+                options.host = value
+                    .parse()
+                    .map_err(|_| "host must be an IPv4 address, such as 192.168.1.10")?;
+                if options.host.is_unspecified() {
+                    return Err("host must name one address; 0.0.0.0 is unsupported".into());
+                }
+            }
+            "--help" | "-h" if args.next().is_none() => return Ok(None),
+            _ => return Err("unrecognized arguments".into()),
         }
-        _ => Err("unrecognized arguments".into()),
     }
+    Ok(Some(options))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::parse_port;
+    use super::parse_options;
 
     fn parse(args: &[&str]) -> Result<Option<u16>, String> {
-        parse_port(args.iter().map(|arg| (*arg).to_owned()))
+        parse_options(args.iter().map(|arg| (*arg).to_owned()))
+            .map(|options| options.map(|options| options.port))
     }
 
     #[test]
@@ -76,6 +96,47 @@ mod tests {
             vec!["--unknown"],
         ] {
             assert!(parse(&args).is_err(), "accepted {args:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod host_tests {
+    use super::*;
+
+    #[test]
+    fn default_is_local_and_explicit_lan_address_works_in_either_flag_order() {
+        assert_eq!(
+            parse_options(std::iter::empty()).unwrap(),
+            Some(Options {
+                host: Ipv4Addr::LOCALHOST,
+                port: 6379,
+            })
+        );
+        for args in [
+            ["--host", "192.168.1.10", "--port", "6380"],
+            ["--port", "6380", "--host", "192.168.1.10"],
+        ] {
+            assert_eq!(
+                parse_options(args.into_iter().map(String::from)).unwrap(),
+                Some(Options {
+                    host: Ipv4Addr::new(192, 168, 1, 10),
+                    port: 6380,
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_or_all_interface_addresses_are_rejected() {
+        for args in [
+            vec!["--host"],
+            vec!["--host", "0.0.0.0"],
+            vec!["--host", "not-an-address"],
+            vec!["--host", "256.1.1.1"],
+            vec!["--host", "::1"],
+        ] {
+            assert!(parse_options(args.into_iter().map(String::from)).is_err());
         }
     }
 }
