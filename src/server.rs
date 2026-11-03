@@ -7,7 +7,7 @@ use tokio::{
 };
 
 use crate::{
-    command::{Execution, Session, pop_reply},
+    command::{Execution, Session, pop_reply, wrong_type},
     protocol,
     store::Store,
 };
@@ -64,8 +64,11 @@ async fn serve_connection(mut socket: TcpStream, store: Arc<Store>) -> io::Resul
                     }
                 };
                 match value {
-                    Some(popped) => protocol::encode_reply(&pop_reply(popped.key, popped.value))?,
-                    None => protocol::encode_null_array(),
+                    Ok(Some(popped)) => {
+                        protocol::encode_reply(&pop_reply(popped.key, popped.value))?
+                    }
+                    Ok(None) => protocol::encode_null_array(),
+                    Err(_) => protocol::encode_reply(&wrong_type())?,
                 }
             }
         };
@@ -166,6 +169,45 @@ mod tests {
             PopAttempt::Ready(popped) => assert_eq!(popped.value.as_ref(), b"kept"),
             PopAttempt::Waiting(_) => panic!("disconnected client consumed a later item"),
         }
+    }
+
+    #[tokio::test]
+    async fn blocked_type_error_reaches_client_without_consuming_later_data() {
+        let (store, mut client, task) = waiting_connection().await;
+        // waiting_connection observes registration on jobs,a,b,c,d first.
+        store.set(0, b"jobs".to_vec(), Bytes::from_static(b"text"));
+        store
+            .push(
+                0,
+                Bytes::from_static(b"d"),
+                vec![Bytes::from_static(b"kept")],
+                Side::Right,
+            )
+            .unwrap();
+        let expected = b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
+        let mut response = vec![0; expected.len()];
+        timeout(Duration::from_secs(3), client.read_exact(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(response, expected);
+        client.write_all(b"*1\r\n$4\r\nPING\r\n").await.unwrap();
+        let mut pong = [0; 7];
+        timeout(Duration::from_secs(3), client.read_exact(&mut pong))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&pong, b"+PONG\r\n");
+        assert_eq!(store.exists(0, &[b"d".to_vec()]), 1);
+        for key in [b"jobs".as_slice(), b"a", b"b", b"c", b"d"] {
+            assert_eq!(store.waiter_count(0, key), 0);
+        }
+        drop(client);
+        timeout(Duration::from_secs(3), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test]

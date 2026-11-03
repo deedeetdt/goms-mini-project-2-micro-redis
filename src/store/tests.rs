@@ -273,10 +273,16 @@ fn assert_no_waiters(store: &Store) {
 }
 
 // Bound even indefinite-pop tests so a lost delivery fails instead of hanging.
-async fn waited(pending: PendingPop) -> Option<Popped> {
+async fn pop_result(pending: PendingPop) -> PopResult {
     tokio::time::timeout(Duration::from_secs(3), pending.wait())
         .await
         .expect("request did not complete")
+}
+
+async fn waited(pending: PendingPop) -> Option<Popped> {
+    pop_result(pending)
+        .await
+        .expect("unexpected pop type error")
 }
 
 async fn delivered(pending: PendingPop) -> Popped {
@@ -454,13 +460,121 @@ async fn concurrent_pushes_to_different_keys_claim_one_request_once() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn string_at_one_watched_key_does_not_prevent_delivery_from_another_key() {
+async fn blocked_pop_rechecks_earlier_wrong_type_keys_and_preserves_pushed_items() {
+    for side in [Side::Left, Side::Right] {
+        let store = Arc::new(Store::default());
+        let pending = queued_on(&store, &[b"a", b"b"], side, None);
+        store.set(0, b"a".to_vec(), Bytes::from_static(b"text"));
+        push_item(&store, b"b", b"item");
+        // The earlier watched key is now a string: waking this request must
+        // report WRONGTYPE without consuming the item pushed to the later key.
+        assert_eq!(store.exists(0, &[b"b".to_vec()]), 1);
+        assert!(matches!(pop_result(pending).await, Err(WrongType)));
+        let PopAttempt::Ready(kept) = store
+            .begin_pop(0, vec![Bytes::from_static(b"b")], Side::Left, None)
+            .unwrap()
+        else {
+            panic!("pushed item was lost");
+        };
+        assert_eq!(kept.value.as_ref(), b"item");
+        assert_eq!(store.get(0, b"a").unwrap().unwrap().as_ref(), b"text");
+        assert_no_waiters(&store);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn blocked_pop_uses_an_earlier_ready_list_before_a_later_wrong_type_key() {
+    for side in [Side::Left, Side::Right] {
+        let store = Arc::new(Store::default());
+        let pending = queued_on(&store, &[b"a", b"b"], side, None);
+        store.set(0, b"b".to_vec(), Bytes::from_static(b"text"));
+        assert_eq!(
+            store
+                .push(
+                    0,
+                    Bytes::from_static(b"a"),
+                    vec![Bytes::from_static(b"first"), Bytes::from_static(b"last")],
+                    Side::Right
+                )
+                .unwrap(),
+            2
+        );
+        let popped = delivered(pending).await;
+        let (expected, remaining) = match side {
+            Side::Left => (b"first".as_slice(), b"last".as_slice()),
+            Side::Right => (b"last".as_slice(), b"first".as_slice()),
+        };
+        assert_eq!(popped.key.as_ref(), b"a");
+        assert_eq!(popped.value.as_ref(), expected);
+        let PopAttempt::Ready(kept) = store
+            .begin_pop(0, vec![Bytes::from_static(b"a")], side, None)
+            .unwrap()
+        else {
+            panic!("remaining list item was lost");
+        };
+        assert_eq!(kept.value.as_ref(), remaining);
+        assert_eq!(store.get(0, b"b").unwrap().unwrap().as_ref(), b"text");
+        assert_no_waiters(&store);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn blocked_type_error_leaves_items_for_the_next_fifo_waiters() {
     let store = Arc::new(Store::default());
-    let pending = queued_on(&store, &[b"a", b"b"], Side::Left, None);
+    let invalid = queued_on(&store, &[b"a", b"b", b"c", b"d", b"e"], Side::Left, None);
+    let next = queued_on(&store, &[b"b", b"c"], Side::Left, None);
+    let last = queued_on(&store, &[b"b", b"d"], Side::Right, None);
     store.set(0, b"a".to_vec(), Bytes::from_static(b"text"));
-    push_item(&store, b"b", b"item");
-    assert_eq!(delivered(pending).await.key.as_ref(), b"b");
-    assert_eq!(store.get(0, b"a").unwrap().unwrap().as_ref(), b"text");
+    assert_eq!(
+        store
+            .push(
+                0,
+                Bytes::from_static(b"b"),
+                vec![Bytes::from_static(b"first"), Bytes::from_static(b"last")],
+                Side::Right
+            )
+            .unwrap(),
+        2
+    );
+    assert!(matches!(pop_result(invalid).await, Err(WrongType)));
+    assert_eq!(delivered(next).await.value.as_ref(), b"first");
+    assert_eq!(delivered(last).await.value.as_ref(), b"last");
+    assert_eq!(store.exists(0, &[b"b".to_vec()]), 0);
+    assert_no_waiters(&store);
+}
+
+#[tokio::test(start_paused = true)]
+async fn expired_waiter_times_out_before_a_later_type_error_and_preserves_fifo() {
+    let store = Arc::new(Store::default());
+    let timed = queued_on(
+        &store,
+        &[b"a", b"b"],
+        Side::Left,
+        Some(Instant::now() + Duration::from_secs(1)),
+    );
+    store.set(0, b"a".to_vec(), Bytes::from_static(b"text"));
+    advance(Duration::from_secs(2)).await;
+    let live = queued_on(&store, &[b"b"], Side::Left, None);
+    push_item(&store, b"b", b"live");
+    assert!(matches!(pop_result(timed).await, Ok(None)));
+    assert_eq!(delivered(live).await.value.as_ref(), b"live");
+    assert_no_waiters(&store);
+}
+
+#[tokio::test(start_paused = true)]
+async fn completed_type_error_wins_even_if_the_client_polls_after_its_deadline() {
+    let store = Arc::new(Store::default());
+    let pending = queued_on(
+        &store,
+        &[b"a", b"b"],
+        Side::Left,
+        Some(Instant::now() + Duration::from_secs(1)),
+    );
+    store.set(0, b"a".to_vec(), Bytes::from_static(b"text"));
+    push_item(&store, b"b", b"kept");
+    advance(Duration::from_secs(2)).await;
+    assert!(matches!(pop_result(pending).await, Err(WrongType)));
+    assert_eq!(store.exists(0, &[b"b".to_vec()]), 1);
     assert_no_waiters(&store);
 }
 

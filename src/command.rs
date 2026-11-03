@@ -180,7 +180,7 @@ pub fn pop_reply(key: Bytes, value: Bytes) -> BytesFrame {
     ])
 }
 
-fn wrong_type() -> BytesFrame {
+pub(crate) fn wrong_type() -> BytesFrame {
     BytesFrame::Error("WRONGTYPE Operation against a key holding the wrong kind of value".into())
 }
 

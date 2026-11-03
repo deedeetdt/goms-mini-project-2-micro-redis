@@ -3,14 +3,21 @@ use std::collections::HashMap;
 use bytes::Bytes;
 use tokio::{sync::oneshot, time::Instant};
 
-use super::{Popped, Side};
+use super::{PopResult, Side};
 
 // One record owns the sender. Each watched key contributes a link in its FIFO.
 pub(super) struct Waiter {
     links: Vec<Link>,
     pub side: Side,
     pub deadline: Option<Instant>,
-    pub sender: oneshot::Sender<Option<Popped>>,
+    pub sender: oneshot::Sender<PopResult>,
+}
+
+impl Waiter {
+    // Links retain the caller's key order, with duplicate keys removed.
+    pub fn keys(&self) -> impl Iterator<Item = &Bytes> {
+        self.links.iter().map(|link| &link.key)
+    }
 }
 
 struct Link {
@@ -41,7 +48,7 @@ impl Waiters {
         keys: Vec<Bytes>,
         side: Side,
         deadline: Option<Instant>,
-        sender: oneshot::Sender<Option<Popped>>,
+        sender: oneshot::Sender<PopResult>,
     ) -> u64 {
         let id = self.next_id;
         self.next_id = id.checked_add(1).expect("waiter ID space exhausted");

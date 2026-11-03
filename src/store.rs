@@ -51,6 +51,9 @@ pub struct Popped {
     pub value: Bytes,
 }
 
+// A completed wait can deliver an item, time out, or report a type error.
+pub type PopResult = Result<Option<Popped>, WrongType>;
+
 pub enum PopAttempt {
     Ready(Popped),
     Waiting(PendingPop),
@@ -71,6 +74,33 @@ impl Default for Store {
         Self {
             databases: std::array::from_fn(|_| Mutex::new(Database::default())),
         }
+    }
+}
+
+impl Database {
+    // Initial pops and woken requests use the same ordered lookup under the
+    // database lock. Stop at the first ready list or encountered wrong type.
+    fn pop_ready<'key>(
+        &mut self,
+        keys: impl IntoIterator<Item = &'key Bytes>,
+        side: Side,
+    ) -> PopResult {
+        for key in keys {
+            if let Some(entry) = self.entries.get_mut(key) {
+                let Value::List(list) = entry else {
+                    return Err(WrongType);
+                };
+                let value = side.pop(list).expect("stored lists are nonempty");
+                if list.is_empty() {
+                    self.entries.remove(key);
+                }
+                return Ok(Some(Popped {
+                    key: key.clone(),
+                    value,
+                }));
+            }
+        }
+        Ok(None)
     }
 }
 
@@ -144,21 +174,25 @@ impl Store {
                 .deadline
                 .is_some_and(|deadline| deadline <= Instant::now())
             {
-                let _ = waiter.sender.send(None);
+                let _ = waiter.sender.send(Ok(None));
                 continue;
             }
-            let Some(Value::List(list)) = db.entries.get_mut(&key) else {
-                unreachable!("the push created a list under this lock");
-            };
-            let value = waiter.side.pop(list).expect("list is nonempty");
-            let popped = Popped {
-                key: key.clone(),
-                value,
-            };
-            // send() is synchronous. Claim, all-key cleanup and delivery happen
-            // under one lock, before another push or timeout can claim this ID.
-            if let Err(Some(popped)) = waiter.sender.send(Some(popped)) {
-                waiter.side.push(list, popped.value);
+            // A key may have changed type while this request was waiting.
+            // Recheck all watched keys, not just the key that received the push.
+            let side = waiter.side;
+            let result = db.pop_ready(waiter.keys(), side);
+            debug_assert!(!matches!(result, Ok(None)), "the pushed key is ready");
+            // Claim, ordered recheck and delivery share one lock. If the client
+            // disappears after we pop, restore its item before serving others.
+            if let Err(Ok(Some(popped))) = waiter.sender.send(result) {
+                let entry = db
+                    .entries
+                    .entry(popped.key)
+                    .or_insert_with(|| Value::List(VecDeque::new()));
+                let Value::List(list) = entry else {
+                    unreachable!("no other command can replace this list under the lock");
+                };
+                side.push(list, popped.value);
             }
         }
         if matches!(db.entries.get(&key), Some(Value::List(list)) if list.is_empty()) {
@@ -177,22 +211,8 @@ impl Store {
         let mut db = self.databases[database]
             .lock()
             .expect("database lock poisoned");
-        // Check in argument order. A ready earlier list wins without inspecting
-        // later keys; a string encountered before any ready list is WRONGTYPE.
-        for key in &keys {
-            if let Some(entry) = db.entries.get_mut(key) {
-                let Value::List(list) = entry else {
-                    return Err(WrongType);
-                };
-                let value = side.pop(list).expect("stored lists are nonempty");
-                if list.is_empty() {
-                    db.entries.remove(key);
-                }
-                return Ok(PopAttempt::Ready(Popped {
-                    key: key.clone(),
-                    value,
-                }));
-            }
+        if let Some(popped) = db.pop_ready(&keys, side)? {
+            return Ok(PopAttempt::Ready(popped));
         }
         // Check all keys and register under one lock: no push can slip between.
         // Repeated keys keep their first position but need only one registration.

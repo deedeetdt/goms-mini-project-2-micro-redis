@@ -5,7 +5,7 @@ use tokio::{
     time::{Instant, sleep_until},
 };
 
-use crate::store::{Popped, Store};
+use crate::store::{PopResult, Store};
 
 // Owns one registered request, which may appear in several key queues.
 // Dropping it unregisters all keys, including when the connection task is
@@ -14,7 +14,7 @@ pub struct PendingPop {
     store: Arc<Store>,
     database: usize,
     id: u64,
-    receiver: oneshot::Receiver<Option<Popped>>,
+    receiver: oneshot::Receiver<PopResult>,
     deadline: Option<Instant>,
     registered: bool,
 }
@@ -24,7 +24,7 @@ impl PendingPop {
         store: Arc<Store>,
         database: usize,
         id: u64,
-        receiver: oneshot::Receiver<Option<Popped>>,
+        receiver: oneshot::Receiver<PopResult>,
         deadline: Option<Instant>,
     ) -> Self {
         Self {
@@ -38,7 +38,7 @@ impl PendingPop {
     }
 
     // No database lock is held while awaiting either the channel or the timer.
-    pub async fn wait(mut self) -> Option<Popped> {
+    pub async fn wait(mut self) -> PopResult {
         let received = if let Some(deadline) = self.deadline {
             tokio::select! {
                 received = &mut self.receiver => received,
@@ -46,7 +46,7 @@ impl PendingPop {
                     if self.store.remove_waiter(self.database, self.id) {
                         // Removing the registration under the lock wins the timeout race.
                         self.registered = false;
-                        return None;
+                        return Ok(None);
                     }
                     // A push already removed the registration and completed the
                     // channel. Keep that result, even if the timer is also ready.

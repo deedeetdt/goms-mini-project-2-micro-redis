@@ -80,6 +80,9 @@ keyspace. GET on a list, or a push on a string, returns WRONGTYPE. Pops check
 keys from left to right: an encountered string returns WRONGTYPE, while an
 earlier ready list completes the pop without inspecting later keys. SET replaces
 an existing list with a string. Removing the last list item deletes its key.
+A waiting pop repeats that ordered key/type check when a push wakes it. If an
+earlier watched key has become a string, it returns WRONGTYPE and leaves the
+pushed item available. A ready list before a later string still supplies its item.
 
 ### Try a blocking pop with two clients
 
@@ -214,7 +217,7 @@ RPUSH -> lock same DB -> add all values -> serve oldest waiters -> unlock DB
 All key checks and registrations happen under the same lock. A producer cannot
 push between them and leave the consumer asleep despite available data. The
 one-shot channel retains a result even if it arrives before the consumer awaits.
-It sends either an owned `Popped { key, value }` result or a timeout result.
+The channel carries an owned `Popped { key, value }`, a timeout, or a type error.
 There is no key polling loop and no extra task spawned per waiting request.
 
 Each key's FIFO queue stores its first and last request IDs. A separate map
@@ -232,8 +235,9 @@ A push claims the oldest request record and removes its links from every
 watched queue, all under the database lock. For a link `10 -> 42 -> 73`, removing
 42 connects 10 directly to 73. It updates the queue's ends when needed and removes
 an empty queue. It does not search through the other waiting clients.
-It then sends the key/value result. Another producer must acquire the same lock
-and cannot find that request a second time. Removing an ID preserves the FIFO
+It rechecks the watched keys in their original order, then sends the selected
+key/value or a type error. An error consumes no item. Another producer must
+acquire the same lock and cannot find that request a second time. Removing an ID preserves the FIFO
 order of the remaining clients. Duplicate keys do not create duplicate entries.
 
 A `PendingPop` owns the receiver and the responsibility to cancel its request ID.
@@ -267,12 +271,12 @@ A command must take effect at one point between its request and reply:
 - `LPUSH`/`RPUSH`: add the complete batch under the lock, before serving waiters.
 - Immediate `BLPOP`/`BRPOP`: check keys in order and remove the first available
   item under one lock. No other command can change a key during that search.
-- Waiting pop: claim its shared request, remove all its registrations, then
-  successfully send the removed key/value through its channel under the same lock.
+- Waiting pop: claim its shared request, remove all its registrations, recheck
+  watched keys in argument order, and send an item or type error under the same lock.
   A failed send restores the item to its original end before another waiter is
   considered.
 - Timeout: remove the registration without consuming data, or observe its expired
-  deadline while holding that lock during a push. A prior successful delivery wins.
+  deadline while holding that lock during a push. A prior completed reply wins.
 
 The mutex orders commands sharing a database. A command completing before
 another starts has already released its lock. Different databases are independent
@@ -303,7 +307,8 @@ is left behind. This uses safe Rust and no additional dependency.
 Pushes add N values in O(N), plus bounded key-link bookkeeping for each waiting
 request served or skipped. For R such requests, state processing is expected
 O(N + R*K) with K at most five. Serving blocked clients is additional work beyond
-inserting list elements; each completed request is claimed once. Timeout and
+inserting list elements; each completed request is claimed once. A waking request
+also rechecks up to K watched keys; it does not scan unrelated clients. Timeout and
 cancellation also use indexed removal. Allocation, hashing payload bytes and
 network copies have their usual separate costs.
 
@@ -325,6 +330,8 @@ ends, batch order, type errors, SET overwriting a list, empty-key removal, timeo
 wire types, database isolation and producer progress while another client waits.
 Multi-key tests cover argument order, five-key limits, duplicate/binary/empty keys,
 ordered type errors, overlapping FIFO waits and removal of all registrations.
+Regression cases cover key types changing while blocked, preserving pushed items
+on error, subsequent FIFO delivery, delayed error replies and timeout/error races.
 Indexed-queue tests check head/middle/tail removal, bidirectional links and
 mixed cancellation/delivery against a simple FIFO model. Timeout parsing tests
 separate numeric underflow, exact zero and tiny representable positive values.
@@ -340,4 +347,4 @@ TCP helpers live in `tests/common/mod.rs`; store race tests live in
 `src/store/tests.rs`; queue-link tests live in `src/store/waiters/tests.rs`.
 
 Tests provide regression evidence; they are not an automatic exhaustive
-linearizability checker. Final cross-stage auditing and demo preparation remain.
+linearizability checker. Use the manual examples above to rehearse the live demo.
